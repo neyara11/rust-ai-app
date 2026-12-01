@@ -525,6 +525,20 @@ function appInitials(name) {
   return (letters || "AI").toUpperCase();
 }
 
+function setAppAvatar(el, icon, name) {
+  if (!el) return;
+  el.textContent = "";
+  if (icon) {
+    const img = document.createElement("img");
+    img.className = "app-icon-img";
+    img.src = icon;
+    img.alt = "";
+    el.appendChild(img);
+  } else {
+    el.textContent = appInitials(name);
+  }
+}
+
 function esc(v) {
   return String(v == null ? "" : v).replace(/[&<>"']/g, (c) => ({
     "&": "&amp;",
@@ -734,7 +748,7 @@ async function openApp(appId) {
     renderAppSwitcher();
 
     const wsIcon = $("ws-app-icon");
-    if (wsIcon) wsIcon.textContent = appInitials(ctx.appMeta.name || appId);
+    if (wsIcon) setAppAvatar(wsIcon, ctx.appMeta.icon, ctx.appMeta.name || appId);
     const wsVersion = $("ws-version");
     if (wsVersion) wsVersion.textContent = `v${ctx.appMeta.version || "0.1.0"}`;
     const wsPublisher = $("ws-publisher");
@@ -808,7 +822,7 @@ async function closeApp() {
     const back = $("ws-back");
     if (back) back.hidden = true;
     const icon = $("ws-app-icon");
-    if (icon) icon.textContent = "AI";
+    if (icon) setAppAvatar(icon, null, null);
     $("ws-title").textContent = "Агент не выбран";
     $("ws-publisher").textContent = "выберите приложение в каталоге";
     const folder = $("ws-folder");
@@ -3737,6 +3751,47 @@ async function cleanupArtifacts() {
   });
 }
 
+async function resetHungSessions() {
+  const ok = await askConfirm({
+    title: "Убрать зависшие сессии?",
+    message:
+      "Все движки opencode будут остановлены, статус «занят» сброшен, осиротевшие процессы сняты. Текущие ответы прервутся.",
+    confirmLabel: "Сбросить",
+    danger: true,
+  });
+  if (!ok) return;
+  await guard(async () => {
+    const report = await invoke("reset_hung_sessions");
+    const problems = report.problems || [];
+    const checked = (report.stopped || []).length;
+    const note = $("reset-sessions-note");
+    const result = $("reset-sessions-result");
+    if (note) note.hidden = false;
+    if (result) {
+      result.textContent = problems.length
+        ? `проверено: ${checked} · ошибок: ${problems.length}`
+        : `проверено приложений: ${checked} · сброшено «занят»: ${report.busy_cleared}`;
+      result.title = problems.join("\n");
+    }
+    if (problems.length) {
+      toast(`Не удалось снять: ${problems[0]}`, true);
+    } else {
+      toast(`Зависшие сессии сброшены · приложений проверено: ${checked}`);
+    }
+    if (ctx.appId && ctx.chatId) {
+      try {
+        const status = await invoke("chat_status", {
+          app_id: ctx.appId,
+          session_id: ctx.chatId,
+        });
+        setBusy(Boolean(status.busy));
+      } catch (_) {
+        setBusy(false);
+      }
+    }
+  });
+}
+
 /* ---------- package wizard ---------- */
 
 function renderPackStatus(info) {
@@ -5009,6 +5064,7 @@ function bind() {
   $("artifact-search").addEventListener("click", searchArtifacts);
   $("artifact-export").addEventListener("click", exportArtifacts);
   $("artifact-cleanup").addEventListener("click", cleanupArtifacts);
+  $("reset-sessions").addEventListener("click", resetHungSessions);
   $("artifact-app").addEventListener("change", () => guard(refreshArtifacts));
   $("artifact-session").addEventListener("change", () => {
     $("artifact-results").innerHTML = "";

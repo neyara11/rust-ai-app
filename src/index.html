@@ -635,6 +635,20 @@
             <div class="sec-row"><span>Лимит ответа MCP-инструмента</span><strong class="mono">64 КиБ (жёсткий)</strong></div>
             <div class="sec-row"><span>Очистка при закрытии сессии</span><strong class="mono">АВТОМАТИЧЕСКИ</strong></div>
           </div>
+
+          <div class="divider"></div>
+
+          <div class="sidebar-label">Зависшие сессии</div>
+          <p class="muted small">Останавливает движки opencode, сбрасывает статус «занят» и снимает осиротевшие процессы после сбоя. Незавершённые ответы будут прерваны.</p>
+          <div class="row-actions" style="margin-top:10px">
+            <button class="ghost small danger-hover" id="reset-sessions" type="button" title="Если процесс не снимается, выполните в PowerShell от администратора: taskkill /PID &lt;pid&gt; /T /F, затем удалите engine.pid">Убрать зависшие сессии</button>
+          </div>
+          <p class="muted small" style="margin-top:10px">Если процесс не снимается (запущен от администратора), выполните в PowerShell от имени администратора:</p>
+          <pre class="cmd-hint">taskkill /PID &lt;pid&gt; /T /F
+Get-ChildItem "$env:LOCALAPPDATA\EcoAIOps\apps\*\engine\engine.pid" | Remove-Item -Force</pre>
+          <div class="policy-note" id="reset-sessions-note" hidden>
+            <div class="sec-row"><span>Результат</span><strong id="reset-sessions-result" class="mono">—</strong></div>
+          </div>
         </div>
 
         <div class="panel">

@@ -113,6 +113,7 @@ pub fn run() {
             commands::open_app,
             commands::close_app,
             commands::close_all_apps,
+            commands::reset_hung_sessions,
             commands::choose_workspace,
             commands::workspace_file_open,
             commands::workspace_file_reveal,
@@ -1486,6 +1487,39 @@ pub fn cli_unrevoke(app_id: Option<&String>) -> i32 {
             println!("{{ \"ok\": false, \"problem\": \"{e}\" }}");
             1
         }
+    }
+}
+
+/// `--reset-sessions`: reaps engine processes left behind by a crash or a
+/// force-killed window for every installed app. Same work as the settings
+/// button (minus in-memory chat state, which only exists in a running GUI).
+/// Bypasses the single-instance lock like `--revoke`: it is the supported way
+/// to stop a hung instance from outside.
+pub fn cli_reset_sessions() -> i32 {
+    let home = registry::home();
+    let mut stopped = Vec::new();
+    let mut problems = Vec::new();
+    for app_id in registry::installed_ids(&home) {
+        match engine::kill_leftover(&home, &app_id) {
+            Ok(()) => stopped.push(app_id),
+            Err(error) => problems.push(format!("{app_id}: {error}")),
+        }
+    }
+    let ok = problems.is_empty();
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&serde_json::json!({
+            "ok": ok,
+            "checked": stopped.len() + problems.len(),
+            "stopped": stopped,
+            "problems": problems
+        }))
+        .unwrap_or_default()
+    );
+    if ok {
+        0
+    } else {
+        1
     }
 }
 

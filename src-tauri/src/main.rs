@@ -64,6 +64,7 @@ fn main() {
         )),
         Some("--revoke") => std::process::exit(eco_platform_lib::cli_revoke(args.get(1))),
         Some("--unrevoke") => std::process::exit(eco_platform_lib::cli_unrevoke(args.get(1))),
+        Some("--reset-sessions") => std::process::exit(eco_platform_lib::cli_reset_sessions()),
         Some("--chat-async") => std::process::exit(locked(|| {
             eco_platform_lib::cli_chat_async(args.get(1), args.get(2))
         })),

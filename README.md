@@ -356,6 +356,7 @@ powershell -File tools\build-installer.ps1 -Trust   # сборка + dev-под�
 --chat <app> <text> [low|medium|high]
 --chat-async <app> <text>
 --chat-sessions <app>
+--reset-sessions            снять зависшие/осиротевшие движки всех приложений
 --system-prompt <app>       показать точный системный промпт движка,
                             включая сгенерированный список инструментов платформы
 --artifact-tool <app> <tool> [json|-]

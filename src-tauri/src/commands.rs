@@ -903,6 +903,55 @@ pub fn close_all_apps(state: tauri::State<'_, AppState>) -> Result<()> {
     Ok(())
 }
 
+/// Stops every live engine, clears in-memory chat state (busy/starting,
+/// approvals, session grants) and reaps engine processes left behind by a
+/// crash or a force-killed window. Used by the "reset hung sessions" button:
+/// an engine that stopped answering would otherwise keep a chat "busy" and
+/// block the next start with a stale `engine.pid`.
+#[tauri::command(rename_all = "snake_case")]
+pub fn reset_hung_sessions(state: tauri::State<'_, AppState>) -> Result<serde_json::Value> {
+    // Drop tracked engines first: `Engine::drop` kills the process tree and
+    // removes its pid file, so the reap below only has true leftovers left.
+    if let Ok(mut engines) = state.engines.lock() {
+        engines.clear();
+    }
+    let busy_cleared = state
+        .busy
+        .lock()
+        .map(|mut busy| {
+            let count = busy.len();
+            busy.clear();
+            count
+        })
+        .unwrap_or(0);
+    if let Ok(mut starting) = state.starting.lock() {
+        starting.clear();
+    }
+    if let Ok(mut pending) = state.pending_permissions.lock() {
+        pending.clear();
+    }
+    if let Ok(mut grants) = state.session_grants.lock() {
+        grants.clear();
+    }
+    if let Ok(mut restart) = state.pending_restart.lock() {
+        restart.clear();
+    }
+
+    let mut stopped = Vec::new();
+    let mut problems = Vec::new();
+    for app_id in registry::installed_ids(&state.home) {
+        match crate::engine::kill_leftover(&state.home, &app_id) {
+            Ok(()) => stopped.push(app_id),
+            Err(error) => problems.push(format!("{app_id}: {error}")),
+        }
+    }
+    Ok(serde_json::json!({
+        "busy_cleared": busy_cleared,
+        "stopped": stopped,
+        "problems": problems,
+    }))
+}
+
 /// Lets the user pick the working folder for an app. The agent's file tools
 /// are confined to this folder.
 #[tauri::command(rename_all = "snake_case")]

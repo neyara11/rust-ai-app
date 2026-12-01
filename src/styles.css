@@ -778,6 +778,21 @@ h2 {
   font-size: 12px;
 }
 
+.cmd-hint {
+  margin: 8px 0 0;
+  padding: 8px 10px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
+  user-select: all;
+}
+
 .label,
 .sidebar-label {
   color: var(--muted);
@@ -4073,6 +4088,7 @@ html[data-theme="light"] .mode-overlay {
   display: grid;
   place-items: center;
   border-radius: 9px;
+  overflow: hidden;
   background: var(--accent-soft);
   color: var(--accent-text);
   font-family: var(--font-mono);
