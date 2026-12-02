@@ -1057,25 +1057,45 @@ allowlist (версии/revoked/TTL/две подписи) и ротация anc
 - Обновлены README, HANDOFF, `docs/APP_LIFECYCLE.md`,
   `docs/CORPORATE_DEPLOYMENT.md`, `docs/ROADMAP_CURRENT.md`.
 
-### P14. UA приложения и версии в LLM-запросах — запланировано, не делать без отдельной задачи
+### P14. UA приложения и мини-аппа в LLM-запросах — сделано (2026-12-01)
 
 - Проблема: на стороне LLM-шлюза приложение не идентифицируется — в `user_agent`
   видно только `opencode/1.19.5 ai-sdk/provider-utils/4.0.23 runtime/bun/1.4.4`,
   а `X-Agent-Id`/`X-Agent-Version`/`X-User` шлюз в своей таблице не показывает.
-- Как: в `build_config` (`src-tauri/src/engine.rs:1091`) рядом с `X-Agent-*`
-  добавить `"User-Agent": format!("ECO-AIOps/{}", app.version)`. Эти headers уже
-  уходят в `provider.<id>.options.headers` (`engine.rs:1056-1061`); opencode мержит
-  `model.headers` после своего `User-Agent`, поэтому наш переопределяет
-  `opencode/<ver>`, а `@ai-sdk/provider-utils` дописывает свои суффиксы.
-- Ожидаемо для 0.5.0: `ECO-AIOps/0.5.0 ai-sdk/provider-utils/4.0.23 runtime/bun/1.4.4`.
+- Формат согласован (2026-11-28): `ECO-AIOps/<platform_version> <app_id>/<app_version>` —
+  два product-токена через пробел (валидно по RFC 9110). Мини-апп указывается
+  парой `app_id`/`app_version` из его манифеста; суффиксы `ai-sdk/provider-utils`
+  и `runtime/bun` остаются как есть.
+- Как: в `build_config` (`src-tauri/src/engine.rs:1452`) в объект `headers` рядом
+  с `X-Agent-*` добавить
+  `"User-Agent": format!("ECO-AIOps/{} {}/{}", env!("CARGO_PKG_VERSION"), app.app_id, app.version)`.
+  Версия платформы — только `env!("CARGO_PKG_VERSION")` (в `build_config` `app` —
+  это `manifest::Manifest` мини-аппа, его `app.version` версией платформы не является).
+  Эти headers уходят в `provider.<id>.options.headers` (`engine.rs:1417-1423`);
+  opencode мержит `model.headers` после своего `User-Agent`, поэтому наш
+  переопределяет `opencode/<ver>`, а `@ai-sdk/provider-utils` дописывает свои суффиксы.
+- Ожидаемо для платформы 0.6.0 и пакета `file-notes` 0.1.0:
+  `ECO-AIOps/0.6.0 file-notes/0.1.0 ai-sdk/provider-utils/4.0.23 runtime/bun/1.4.4`.
   Хвост `ai-sdk/provider-utils/... runtime/bun/...` задаётся сборкой opencode 1.19.5
   и меняется только при апгрейде движка (`tools/engine.lock.json`).
-- Требования: версию брать только из `app.version` (не хардкодить); формат имени
-  продукта согласовать; проверить, что шлюз не срезает кастомный UA; unit-тест на
-  `build_config` (UA содержит `ECO-AIOps/<version>`) и e2e-запрос с проверкой
-  `user_agent` в логах шлюза.
-- Не делать сейчас: сначала подтвердить у ИБ/владельца шлюза, что кастомный UA
-  допустим и как его парсить.
+- Почему пробел, а не `/miniapp/`: строка вида
+  `ECO-AIOps/0.6.0/miniapp/file-notes/0.1.0` кладёт слэши внутрь version, а это не
+  token-символы — часть парсеров её отклонит. Валидная альтернатива при желании
+  шлюза — comment: `ECO-AIOps/0.6.0 (file-notes/0.1.0)`.
+- UA не является подписью: `app_id`/`version` — честный отчёт платформы, локально
+  проверившей подпись пакета, но любой клиент может прислать произвольные
+  значения. Это разметка для аудита/аналитики, не аутентификация мини-аппа.
+  Не класть в UA `X-User`, рабочую папку и пути: UA утекает в логи и ограничен
+  по длине.
+- Требования: версии не хардкодить; проверить, что шлюз не срезает кастомный UA;
+  unit-тест на `build_config` (UA содержит `ECO-AIOps/<platform_version>` и
+  `<app_id>/<app_version>`) и e2e-запрос с проверкой `user_agent` в логах шлюза.
+- Сделано: `user_agent()` в `engine.rs` собирает строку из
+  `env!("CARGO_PKG_VERSION")`, `app.app_id` и `app.version`; заголовок добавлен
+  в `provider.<id>.options.headers` в `build_config`. Unit-тест
+  `provider_headers_carry_platform_and_app_user_agent` проверяет итоговый конфиг.
+- Осталось для эксплуатации: e2e-проверка, что шлюз не срезает UA и корректно
+  парсит `<app_id>/<app_version>` (вне кода платформы).
 
 ### P15. Память фактов — сделано (2026-11-27)
 

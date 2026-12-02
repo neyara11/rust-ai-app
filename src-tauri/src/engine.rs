@@ -1439,6 +1439,18 @@ pub struct GatewayConfig {
     pub artifacts: PathBuf,
 }
 
+/// Product tokens for the LLM `User-Agent`: platform version first, then the
+/// mini-app that owns the turn. HTTP allows multiple product tokens separated
+/// by spaces; slashes stay inside each version, where they are valid.
+fn user_agent(app: &manifest::Manifest) -> String {
+    format!(
+        "ECO-AIOps/{} {}/{}",
+        env!("CARGO_PKG_VERSION"),
+        app.app_id,
+        app.version
+    )
+}
+
 fn build_config(
     app: &manifest::Manifest,
     cfg: &config::UserConfig,
@@ -1450,6 +1462,7 @@ fn build_config(
     policy_override: Option<crate::permissions::PermissionPolicy>,
 ) -> Result<(Value, String, String, Vec<(String, String)>)> {
     let headers = json!({
+        "User-Agent": user_agent(app),
         "X-Agent-Id": format!("{}/{}", app.app_id, app.version),
         "X-Agent-Version": app.version,
         "X-User": user,
@@ -3876,6 +3889,58 @@ mod tests {
         }
         assert_eq!(waiting.len(), MAX_WAITING_ASKS);
         assert_eq!(waiting[0].request.id, "per_2");
+    }
+
+    #[test]
+    fn provider_headers_carry_platform_and_app_user_agent() {
+        let home = std::env::temp_dir().join(format!("eco-engine-ua-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+
+        let app: manifest::Manifest = serde_json::from_value(json!({
+            "schema_version": 2,
+            "app_id": "file-notes",
+            "name": "Files",
+            "version": "0.1.0",
+            "profile": { "system_prompt": "prompt/system.md" }
+        }))
+        .unwrap();
+        let cfg: config::UserConfig = serde_json::from_value(json!({
+            "llm_providers": [{
+                "id": "gw",
+                "endpoint": "https://llm.example",
+                "models": [{ "id": "test-model" }]
+            }]
+        }))
+        .unwrap();
+        let secrets = SecretStore::new(&home);
+        let gateway = GatewayConfig {
+            exe: home.join("eco-platform.exe"),
+            home: home.clone(),
+            workspace: home.clone(),
+            artifacts: home.join("artifacts"),
+        };
+        let token = identity::IssuedToken {
+            token: "t".into(),
+            token_id: "tok".into(),
+            app_id: app.app_id.clone(),
+            app_version: app.version.clone(),
+            issued_at: 0,
+            expires_at: 1,
+        };
+
+        let (config, _, _, _) =
+            build_config(&app, &cfg, &secrets, &gateway, &home, &token, "user", None).unwrap();
+
+        assert_eq!(
+            config["provider"]["gw"]["options"]["headers"]["User-Agent"],
+            json!(format!(
+                "ECO-AIOps/{} file-notes/0.1.0",
+                env!("CARGO_PKG_VERSION")
+            ))
+        );
+
+        let _ = std::fs::remove_dir_all(home);
     }
 
     #[test]
