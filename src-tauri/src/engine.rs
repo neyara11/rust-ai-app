@@ -979,6 +979,42 @@ fn free_port() -> Result<u16> {
     Ok(port)
 }
 
+fn sha256_file(path: &Path) -> Result<String> {
+    use std::io::Read;
+
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let read = file.read(&mut buf)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buf[..read]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+fn verify_engine_sha256(path: &Path, expected: &str) -> Result<()> {
+    let actual = sha256_file(path)?;
+    if !actual.eq_ignore_ascii_case(expected) {
+        return msg(format!(
+            "opencode integrity check failed: expected {expected}, got {actual} ({})",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+fn verify_engine_integrity(path: &Path) -> Result<()> {
+    // Debug builds keep working with a developer-provided engine; release builds
+    // enforce the hash pinned in tools/engine.lock.json at compile time.
+    if cfg!(debug_assertions) {
+        return Ok(());
+    }
+    verify_engine_sha256(path, env!("OPENCODE_EXE_SHA256"))
+}
+
 fn find_binary(home: &Path) -> Result<PathBuf> {
     if let Ok(custom) = std::env::var("ECO_OPENCODE_BIN") {
         let p = PathBuf::from(custom);
@@ -2168,6 +2204,7 @@ impl Engine {
         let pid_file = engine_home.join("engine.pid");
 
         let binary = find_binary(home)?;
+        verify_engine_integrity(&binary)?;
         let models = binary
             .parent()
             .map(|dir| dir.join("models.json"))
@@ -4677,5 +4714,22 @@ mod tests {
         assert!(result.is_err());
         assert_eq!(message_calls.load(Ordering::Relaxed), 1);
         assert_eq!(revert_calls.load(Ordering::Relaxed), 0);
+    }
+}
+
+#[cfg(test)]
+mod integrity_tests {
+    use super::*;
+
+    #[test]
+    fn sha256_file_matches_known_digest() {
+        let path = std::env::temp_dir().join(format!("eco-engine-hash-{}", std::process::id()));
+        std::fs::write(&path, b"abc").unwrap();
+        assert_eq!(
+            sha256_file(&path).unwrap(),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert!(verify_engine_sha256(&path, &"0".repeat(64)).is_err());
+        let _ = std::fs::remove_file(path);
     }
 }
