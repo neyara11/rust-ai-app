@@ -1096,14 +1096,14 @@ allowlist (версии/revoked/TTL/две подписи) и ротация anc
   Эти headers уходят в `provider.<id>.options.headers` (`engine.rs:1417-1423`);
   opencode мержит `model.headers` после своего `User-Agent`, поэтому наш
   переопределяет `opencode/<ver>`, а `@ai-sdk/provider-utils` дописывает свои суффиксы.
-- Ожидаемо для платформы 0.8.0 и пакета `file-notes` 0.1.0:
-  `ECO-AIOps/0.8.0 file-notes/0.1.0 ai-sdk/provider-utils/4.0.23 runtime/bun/1.4.4`.
+- Ожидаемо для платформы 0.8.1 и пакета `file-notes` 0.1.0:
+  `ECO-AIOps/0.8.1 file-notes/0.1.0 ai-sdk/provider-utils/4.0.23 runtime/bun/1.4.4`.
   Хвост `ai-sdk/provider-utils/... runtime/bun/...` задаётся сборкой opencode 1.19.5
   и меняется только при апгрейде движка (`tools/engine.lock.json`).
 - Почему пробел, а не `/miniapp/`: строка вида
-  `ECO-AIOps/0.8.0/miniapp/file-notes/0.1.0` кладёт слэши внутрь version, а это не
+  `ECO-AIOps/0.8.1/miniapp/file-notes/0.1.0` кладёт слэши внутрь version, а это не
   token-символы — часть парсеров её отклонит. Валидная альтернатива при желании
-  шлюза — comment: `ECO-AIOps/0.8.0 (file-notes/0.1.0)`.
+  шлюза — comment: `ECO-AIOps/0.8.1 (file-notes/0.1.0)`.
 - UA не является подписью: `app_id`/`version` — честный отчёт платформы, локально
   проверившей подпись пакета, но любой клиент может прислать произвольные
   значения. Это разметка для аудита/аналитики, не аутентификация мини-аппа.
