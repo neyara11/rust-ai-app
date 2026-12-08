@@ -2250,6 +2250,9 @@ impl Engine {
             .env("XDG_CACHE_HOME", engine_home.join("cache"))
             .env("OPENCODE_SERVER_PASSWORD", &password)
             .env("OPENCODE_DISABLE_AUTOUPDATE", "1")
+            // Channel-specific DB names (opencode-<channel>.db) split chat history
+            // between builds. Pin the shared opencode.db so upgrades keep sessions.
+            .env("OPENCODE_DISABLE_CHANNEL_DB", "1")
             // Closed contour: the engine must not fetch models, npm plugins or
             // LSP servers at runtime. The provider packages it needs are
             // bundled in the opencode binary; models.json is vendored next to it.
