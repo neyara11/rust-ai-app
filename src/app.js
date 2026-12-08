@@ -464,6 +464,15 @@ const ctx = {
   reasoning: "",
   compacting: false,
   memory: null,
+  search: null,
+  searchHits: [],
+  searchTimer: null,
+  templates: [],
+  promptPreviewIndex: null,
+  promptNavSignature: "",
+  promptNavRaf: 0,
+  historySelection: new Set(),
+  historyQuery: "",
 };
 
 const THEME_KEY = "theme";
@@ -627,6 +636,8 @@ function renderApps() {
   for (const app of ctx.apps) {
     const card = document.createElement("div");
     card.className = "card" + (app.trusted ? "" : " untrusted");
+    card.dataset.app = app.app_id;
+    const unread = chatUnreadCount(app.app_id);
     const allowOk = app.allowed !== false;
     const usable = app.trusted && allowOk;
     const allProblems = [...(app.problems || [])];
@@ -673,6 +684,7 @@ function renderApps() {
         </div>
         <span class="badge ${app.trusted ? "ok" : "bad"}">${app.trusted ? (app.signer_fingerprint ? "подпись ок" : "целостность ок") : "не доверенный"}</span>
         ${allowBadge}
+        <span class="badge warn card-unread" data-app-unread="${esc(app.app_id)}" ${unread ? "" : "hidden"}>${unread ? `${unread} новых` : ""}</span>
       </div>
 
       <div class="app-specs">
@@ -693,6 +705,7 @@ function renderApps() {
       </div>`;
     box.appendChild(card);
   }
+  updateUnreadBadges();
 }
 
 async function installApp() {
@@ -736,6 +749,11 @@ async function openApp(appId) {
     ctx.chats = [];
     ctx.chatId = null;
     clearAttachments();
+    closeMessageSearch();
+    closeTemplatesPop();
+    closeHistoryManager();
+    hidePromptPreview();
+    loadTemplates();
     setBusy(false);
 
     $("workspace").hidden = false;
@@ -808,11 +826,26 @@ async function closeApp() {
     ctx.chatId = null;
     ctx.chatItems = [];
     ctx.chatQuery = "";
+    ctx.templates = [];
+    closeMessageSearch();
+    closeTemplatesPop();
+    hidePromptPreview();
+    closeHistoryManager();
     const search = $("chat-search");
     if (search) search.value = "";
     renderChatList();
     $("chat-log").innerHTML = "";
     ctx.rendered = [];
+    const promptNav = $("chat-prompt-nav");
+    if (promptNav) {
+      promptNav.innerHTML = "";
+      promptNav.hidden = true;
+    }
+    ctx.promptNavSignature = "";
+    if (ctx.promptNavRaf) {
+      cancelAnimationFrame(ctx.promptNavRaf);
+      ctx.promptNavRaf = 0;
+    }
     $("chat-list").scrollTop = 0;
     $("apps-panel").hidden = false;
     $("app-switch").hidden = true;
@@ -1246,7 +1279,6 @@ function renderMarkdown(source, options) {
       continue;
     }
     if (!line.trim()) {
-      closeList();
       continue;
     }
 
@@ -1293,14 +1325,15 @@ function renderMarkdown(source, options) {
       html += `<li>${inlineMd(bullet[1])}</li>`;
       continue;
     }
-    const numbered = line.match(/^\s*\d+[.)]\s+(.*)$/);
+    const numbered = line.match(/^\s*(\d+)[.)]\s+(.*)$/);
     if (numbered) {
       if (list !== "ol") {
         closeList();
-        html += "<ol>";
+        const start = Number(numbered[1]);
+        html += start > 1 ? `<ol start="${start}">` : "<ol>";
         list = "ol";
       }
-      html += `<li>${inlineMd(numbered[1])}</li>`;
+      html += `<li>${inlineMd(numbered[2])}</li>`;
       continue;
     }
     closeList();
@@ -1668,6 +1701,7 @@ function buildChatNode(item, streaming, items, index) {
   if (item.role === "tool") {
     const div = document.createElement("div");
     div.className = "msg tool";
+    div.dataset.chatIndex = String(index);
     div.textContent = `⚙ tool: ${item.text}`;
     return div;
   }
@@ -1675,6 +1709,7 @@ function buildChatNode(item, streaming, items, index) {
   if (item.kind === "file") {
     const div = document.createElement("div");
     div.className = "msg " + (item.role === "user" ? "user" : "assistant");
+    div.dataset.chatIndex = String(index);
     const isImage = item.mime && item.mime.startsWith("image/");
     const chip = () => {
       const node = document.createElement("div");
@@ -1718,6 +1753,7 @@ function buildChatNode(item, streaming, items, index) {
   if (item.kind === "reasoning") {
     const details = document.createElement("details");
     details.className = "msg reasoning";
+    details.dataset.chatIndex = String(index);
     const summary = document.createElement("summary");
     summary.textContent = "Ход размышлений модели";
     const body = document.createElement("div");
@@ -1730,6 +1766,7 @@ function buildChatNode(item, streaming, items, index) {
 
   const div = document.createElement("div");
   div.className = "msg " + (item.role === "user" ? "user" : "assistant");
+  div.dataset.chatIndex = String(index);
   const body = document.createElement("div");
   body.className = "msg-body";
   if (item.role === "user") {
@@ -1806,7 +1843,7 @@ function nearLogBottom(log) {
   return log.scrollHeight - log.scrollTop - log.clientHeight < 48;
 }
 
-function renderChat(items) {
+function renderChat(items, streaming = false) {
   const log = $("chat-log");
   const rendered = ctx.rendered || (ctx.rendered = []);
   const atBottom = nearLogBottom(log);
@@ -1832,6 +1869,8 @@ function renderChat(items) {
       <p>Сессия изолирована. Вызовы инструментов ограничены контрактом пакета и проходят через платформенный шлюз.</p>
       <div class="prompt-starters">${starters}</div>`;
     log.appendChild(empty);
+    applyMessageSearch();
+    renderPromptNav();
     updateContextMeter([]);
     return;
   }
@@ -1881,11 +1920,287 @@ function renderChat(items) {
   }
 
   enhanceDiagrams(log);
+  if (!streaming) applyMessageSearch();
+  renderPromptNav();
   updateContextMeter(items);
   if (atBottom) log.scrollTop = log.scrollHeight;
   if (ctx.busy) renderThinking();
 }
 
+/* ---------- message search ---------- */
+
+function clearMessageSearchMarks() {
+  const log = $("chat-log");
+  if (!log) return;
+  log.querySelectorAll("mark.msg-search-hit").forEach((mark) => {
+    mark.replaceWith(document.createTextNode(mark.textContent || ""));
+  });
+  if (log.normalize) log.normalize();
+}
+
+function updateMessageSearchCount() {
+  const count = $("chat-search-count");
+  if (!count) return;
+  const hits = ctx.searchHits || [];
+  const query = (ctx.search && ctx.search.query) || "";
+  if (!query || !hits.length) {
+    count.textContent = "0/0";
+    return;
+  }
+  const active = Math.max(0, Math.min(ctx.search.active || 0, hits.length - 1));
+  count.textContent = `${active + 1}/${hits.length}`;
+}
+
+function applyMessageSearch() {
+  const log = $("chat-log");
+  if (!log) return;
+  const query = ((ctx.search && ctx.search.query) || "").trim();
+  if (!query) {
+    if ((ctx.searchHits || []).length) {
+      clearMessageSearchMarks();
+      ctx.searchHits = [];
+    }
+    updateMessageSearchCount();
+    return;
+  }
+  clearMessageSearchMarks();
+  ctx.searchHits = [];
+  const needle = query.toLowerCase();
+  const walker = document.createTreeWalker(log, NodeFilter.SHOW_TEXT, {
+    acceptNode(node) {
+      if (!node.nodeValue || !node.nodeValue.trim()) return NodeFilter.FILTER_REJECT;
+      if (node.parentElement && node.parentElement.closest("mark.msg-search-hit, script, style, textarea, input, .msg-foot, .diagram-error, .diagram-block, svg")) {
+        return NodeFilter.FILTER_REJECT;
+      }
+      return NodeFilter.FILTER_ACCEPT;
+    },
+  });
+  const nodes = [];
+  while (walker.nextNode()) nodes.push(walker.currentNode);
+  for (const node of nodes) {
+    const text = node.nodeValue || "";
+    const lower = text.toLowerCase();
+    let from = 0;
+    let index = lower.indexOf(needle, from);
+    if (index < 0) continue;
+    const fragment = document.createDocumentFragment();
+    let last = 0;
+    while (index >= 0) {
+      if (index > last) fragment.appendChild(document.createTextNode(text.slice(last, index)));
+      const mark = document.createElement("mark");
+      mark.className = "msg-search-hit";
+      mark.textContent = text.slice(index, index + query.length);
+      fragment.appendChild(mark);
+      ctx.searchHits.push(mark);
+      last = index + query.length;
+      from = last;
+      index = lower.indexOf(needle, from);
+    }
+    if (last < text.length) fragment.appendChild(document.createTextNode(text.slice(last)));
+    node.replaceWith(fragment);
+  }
+  if (ctx.search.active >= ctx.searchHits.length) ctx.search.active = 0;
+  setActiveMessageSearchHit(ctx.search.active || 0, false);
+}
+
+function setActiveMessageSearchHit(index, scroll) {
+  const hits = ctx.searchHits || [];
+  if (!ctx.search) return;
+  if (!hits.length) {
+    ctx.search.active = 0;
+    updateMessageSearchCount();
+    return;
+  }
+  const next = ((index % hits.length) + hits.length) % hits.length;
+  ctx.search.active = next;
+  hits.forEach((hit, at) => hit.classList.toggle("search-hit-active", at === next));
+  if (scroll) {
+    const details = hits[next].closest("details");
+    if (details) details.open = true;
+    hits[next].scrollIntoView({ block: "center", behavior: "smooth" });
+  }
+  updateMessageSearchCount();
+}
+
+function runMessageSearch(scrollFirst) {
+  const input = $("chat-search-input");
+  const query = input ? input.value : "";
+  ctx.search = { query, active: 0 };
+  applyMessageSearch();
+  if (scrollFirst !== false && (ctx.searchHits || []).length) {
+    setActiveMessageSearchHit(0, true);
+  }
+}
+
+function openMessageSearch() {
+  const bar = $("chat-search-bar");
+  const input = $("chat-search-input");
+  if (!bar || !input) return;
+  bar.hidden = false;
+  input.focus();
+  input.select();
+  if (input.value.trim()) runMessageSearch(false);
+}
+
+function closeMessageSearch() {
+  const bar = $("chat-search-bar");
+  if (bar) bar.hidden = true;
+  clearTimeout(ctx.searchTimer);
+  ctx.search = null;
+  ctx.searchHits = [];
+  clearMessageSearchMarks();
+  updateMessageSearchCount();
+}
+
+/* ---------- prompt navigator ---------- */
+
+function promptOrdinalTotal() {
+  return (ctx.chatItems || []).filter(
+    (item) => item.role === "user" && item.kind === "text" && String(item.text || "").trim(),
+  ).length;
+}
+
+function promptOrdinalForIndex(index) {
+  let ordinal = 0;
+  const items = ctx.chatItems || [];
+  for (let i = 0; i <= index && i < items.length; i++) {
+    const item = items[i];
+    if (item.role === "user" && item.kind === "text" && String(item.text || "").trim()) ordinal++;
+  }
+  return ordinal;
+}
+
+function promptIndexForOrdinal(ordinal) {
+  let seen = 0;
+  const items = ctx.chatItems || [];
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i];
+    if (item.role === "user" && item.kind === "text" && String(item.text || "").trim()) {
+      seen++;
+      if (seen === ordinal) return i;
+    }
+  }
+  return -1;
+}
+
+function hidePromptPreview() {
+  const preview = $("chat-prompt-preview");
+  if (preview) preview.hidden = true;
+  ctx.promptPreviewIndex = null;
+}
+
+function renderPromptNav() {
+  const rail = $("chat-prompt-nav");
+  if (!rail) return;
+  const items = ctx.chatItems || [];
+  const prompts = [];
+  for (let index = 0; index < items.length; index++) {
+    const item = items[index];
+    if (item.role === "user" && item.kind === "text" && String(item.text || "").trim()) {
+      prompts.push(index);
+    }
+  }
+  const signature = `${ctx.appId || ""}|${ctx.chatId || ""}|${prompts.join(",")}`;
+  if (signature === ctx.promptNavSignature && rail.childElementCount === prompts.length) {
+    schedulePromptNavActive();
+    return;
+  }
+  ctx.promptNavSignature = signature;
+  hidePromptPreview();
+  rail.innerHTML = "";
+  prompts.forEach((index, at) => {
+    const pin = document.createElement("button");
+    pin.type = "button";
+    pin.className = "prompt-pin";
+    pin.dataset.promptIndex = String(index);
+    pin.dataset.promptOrdinal = String(at + 1);
+    pin.title = `Запрос ${at + 1}`;
+    pin.setAttribute("aria-label", `Перейти к запросу ${at + 1}`);
+    pin.innerHTML = '<span class="prompt-pin-dot" aria-hidden="true"></span>';
+    rail.appendChild(pin);
+  });
+  rail.hidden = prompts.length === 0;
+  schedulePromptNavActive();
+}
+
+function schedulePromptNavActive() {
+  if (ctx.promptNavRaf) return;
+  ctx.promptNavRaf = requestAnimationFrame(() => {
+    ctx.promptNavRaf = 0;
+    syncPromptNavActive();
+  });
+}
+
+function syncPromptNavActive() {
+  const rail = $("chat-prompt-nav");
+  const log = $("chat-log");
+  if (!rail || !log || rail.hidden) return;
+  const pins = [...rail.querySelectorAll("[data-prompt-index]")];
+  if (!pins.length) return;
+  const top = log.getBoundingClientRect().top + 60;
+  let active = pins[0];
+  for (const pin of pins) {
+    const node = log.querySelector(`[data-chat-index="${pin.dataset.promptIndex}"]`);
+    if (node && node.getBoundingClientRect().top <= top) active = pin;
+    else break;
+  }
+  pins.forEach((pin) => pin.classList.toggle("active", pin === active));
+}
+
+function scrollToPromptIndex(index) {
+  const log = $("chat-log");
+  if (!log) return;
+  const node = log.querySelector(`[data-chat-index="${index}"]`);
+  if (!node) return;
+  node.scrollIntoView({ block: "start", behavior: "smooth" });
+  node.classList.add("prompt-flash");
+  setTimeout(() => node.classList.remove("prompt-flash"), 1200);
+}
+
+function showPromptPreview(pin) {
+  const preview = $("chat-prompt-preview");
+  const wrap = $("chat-log-wrap");
+  const rail = $("chat-prompt-nav");
+  if (!preview || !wrap || !rail || !pin) return;
+  const index = Number(pin.dataset.promptIndex);
+  const item = (ctx.chatItems || [])[index];
+  if (!item) return;
+  const ordinal = Number(pin.dataset.promptOrdinal) || promptOrdinalForIndex(index);
+  const total = promptOrdinalTotal();
+  const text = String(item.text || "").trim();
+  const excerpt = text.length > 260 ? `${text.slice(0, 260)}…` : text;
+  ctx.promptPreviewIndex = index;
+  preview.dataset.promptIndex = String(index);
+  preview.innerHTML = `
+    <div class="prompt-preview-head">Запрос ${ordinal} из ${total}</div>
+    <div class="prompt-preview-text">${esc(excerpt)}</div>
+    <div class="prompt-preview-actions">
+      <button class="ghost small" type="button" data-prompt-prev ${ordinal <= 1 ? "disabled" : ""} title="Предыдущий запрос">↑</button>
+      <button class="ghost small" type="button" data-prompt-next ${ordinal >= total ? "disabled" : ""} title="Следующий запрос">↓</button>
+    </div>`;
+  preview.hidden = false;
+  const wrapRect = wrap.getBoundingClientRect();
+  const pinRect = pin.getBoundingClientRect();
+  const railRect = rail.getBoundingClientRect();
+  const height = preview.offsetHeight;
+  let top = pinRect.top - wrapRect.top - 8;
+  top = Math.max(6, Math.min(top, wrap.clientHeight - height - 6));
+  preview.style.top = `${Math.round(top)}px`;
+  preview.style.left = `${Math.round(railRect.right - wrapRect.left + 6)}px`;
+}
+
+function navigatePromptPreview(delta) {
+  const index = ctx.promptPreviewIndex;
+  if (index == null) return;
+  const ordinal = promptOrdinalForIndex(index) + delta;
+  const nextIndex = promptIndexForOrdinal(ordinal);
+  if (nextIndex < 0) return;
+  scrollToPromptIndex(nextIndex);
+  const pin = $("chat-prompt-nav")?.querySelector(`[data-prompt-index="${nextIndex}"]`);
+  if (pin) showPromptPreview(pin);
+}
+
+/* ---------- context meter ---------- */
 // Shows how much of the model context window the last turn occupied, how many
 // of those tokens came from the provider cache, and (in the tooltip) the cache
 // hit rate. The prompt usage comes from the assistant message; the window size
@@ -2266,6 +2581,7 @@ function renderAppSwitcher() {
   }
   if (ctx.appId) sel.value = ctx.appId;
   sel.hidden = !ctx.appId;
+  updateUnreadBadges();
 }
 
 async function syncBusy() {
@@ -2356,6 +2672,147 @@ function togglePinnedChat(id) {
   renderChatList();
 }
 
+const UNREAD_KEY = "eco.unread";
+
+function readStoredJson(key, fallback) {
+  try {
+    const raw = localStorage.getItem(key);
+    return raw ? JSON.parse(raw) : fallback;
+  } catch (_) {
+    return fallback;
+  }
+}
+
+function writeStoredJson(key, value) {
+  try {
+    localStorage.setItem(key, JSON.stringify(value));
+  } catch (_) {}
+}
+
+function unreadStore() {
+  const raw = readStoredJson(UNREAD_KEY, {});
+  return raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
+}
+
+function chatUnreadCount(appId) {
+  const entry = unreadStore()[appId];
+  return entry && typeof entry === "object" ? Object.keys(entry).length : 0;
+}
+
+function isChatUnread(appId, sessionId) {
+  const entry = unreadStore()[appId];
+  return Boolean(entry && entry[sessionId]);
+}
+
+function updateUnreadBadges() {
+  const badge = $("ws-unread-badge");
+  if (badge) {
+    const count = ctx.appId ? chatUnreadCount(ctx.appId) : 0;
+    badge.hidden = !count;
+    badge.textContent = count ? `${count} новых` : "";
+    badge.title = count ? `Непрочитанных ответов: ${count}` : "";
+  }
+  const switcher = $("app-switch");
+  if (switcher) {
+    for (const option of switcher.options) {
+      const app = (ctx.apps || []).find((item) => item.app_id === option.value);
+      const count = chatUnreadCount(option.value);
+      option.textContent = `${(app && app.name) || option.value}${count ? ` · ${count}` : ""}`;
+    }
+  }
+  document.querySelectorAll("[data-app-unread]").forEach((el) => {
+    const count = chatUnreadCount(el.dataset.appUnread);
+    el.hidden = !count;
+    el.textContent = count ? `${count} новых` : "";
+  });
+}
+
+function markChatUnread(appId, sessionId) {
+  if (!appId || !sessionId) return;
+  const store = unreadStore();
+  store[appId] = store[appId] && typeof store[appId] === "object" ? store[appId] : {};
+  store[appId][sessionId] = Date.now();
+  writeStoredJson(UNREAD_KEY, store);
+  updateUnreadBadges();
+  if (ctx.appId === appId) renderChatList();
+}
+
+function clearChatUnread(appId, sessionId) {
+  if (!appId || !sessionId) return;
+  const store = unreadStore();
+  if (store[appId] && store[appId][sessionId]) {
+    delete store[appId][sessionId];
+    if (!Object.keys(store[appId]).length) delete store[appId];
+    writeStoredJson(UNREAD_KEY, store);
+  }
+  updateUnreadBadges();
+  if (ctx.appId === appId) renderChatList();
+}
+
+function forgetChatUnread(appId, sessionId) {
+  if (!appId || !sessionId) return;
+  const store = unreadStore();
+  if (store[appId] && store[appId][sessionId]) {
+    delete store[appId][sessionId];
+    if (!Object.keys(store[appId]).length) delete store[appId];
+    writeStoredJson(UNREAD_KEY, store);
+  }
+}
+
+function archivedKey(appId) {
+  return `eco.archived.${appId || ""}`;
+}
+
+function archivedChatIds(appId) {
+  const list = readStoredJson(archivedKey(appId), []);
+  return new Set(Array.isArray(list) ? list.filter((id) => typeof id === "string") : []);
+}
+
+function saveArchivedChatIds(appId, ids) {
+  writeStoredJson(archivedKey(appId), [...ids]);
+}
+
+function setChatArchived(appId, sessionId, archived) {
+  const ids = archivedChatIds(appId);
+  if (archived) ids.add(sessionId);
+  else ids.delete(sessionId);
+  saveArchivedChatIds(appId, ids);
+}
+
+function forgetChatLocalState(appId, sessionId) {
+  if (!appId || !sessionId) return;
+  const pins = pinnedChatIds().filter((id) => id !== sessionId);
+  try {
+    localStorage.setItem(pinnedChatsKey(), JSON.stringify(pins));
+  } catch (_) {}
+  const archived = archivedChatIds(appId);
+  if (archived.delete(sessionId)) saveArchivedChatIds(appId, archived);
+  forgetChatUnread(appId, sessionId);
+  updateUnreadBadges();
+}
+
+function templatesKey(appId) {
+  return `eco.templates.${appId || ""}`;
+}
+
+function loadTemplates() {
+  const list = readStoredJson(templatesKey(ctx.appId), []);
+  ctx.templates = Array.isArray(list)
+    ? list.filter(
+        (item) =>
+          item &&
+          typeof item.id === "string" &&
+          typeof item.name === "string" &&
+          typeof item.text === "string",
+      )
+    : [];
+  return ctx.templates;
+}
+
+function persistTemplates() {
+  writeStoredJson(templatesKey(ctx.appId), ctx.templates || []);
+}
+
 function chatRow(chat, pinned) {
   const row = document.createElement("div");
   row.className = "chat-row";
@@ -2390,6 +2847,13 @@ function chatRow(chat, pinned) {
   del.dataset.del = chat.id;
 
   row.appendChild(btn);
+  if (isChatUnread(ctx.appId, chat.id)) {
+    const unread = document.createElement("span");
+    unread.className = "chat-unread-dot";
+    unread.title = "Непрочитанный ответ";
+    unread.setAttribute("aria-label", "Непрочитанный ответ");
+    row.appendChild(unread);
+  }
   row.appendChild(pin);
   row.appendChild(del);
   return row;
@@ -2399,8 +2863,11 @@ function renderChatList() {
   const box = $("chat-list");
   box.innerHTML = "";
   const query = (ctx.chatQuery || "").trim().toLowerCase();
+  const archived = archivedChatIds(ctx.appId);
   const chats = (ctx.chats || []).filter(
-    (chat) => !query || String(chat.title || "").toLowerCase().includes(query),
+    (chat) =>
+      !archived.has(chat.id) &&
+      (!query || String(chat.title || "").toLowerCase().includes(query)),
   );
   const pinned = new Set(pinnedChatIds());
   const pinnedChats = chats.filter((chat) => pinned.has(chat.id));
@@ -2432,6 +2899,7 @@ function renderChatList() {
     empty.textContent = "Ничего не найдено";
     box.appendChild(empty);
   }
+  updateUnreadBadges();
 }
 
 function setViewTitle(text) {
@@ -2471,6 +2939,7 @@ function activateTab(name) {
 function showCatalog() {
   $("workspace").hidden = true;
   $("apps-panel").hidden = false;
+  hidePromptPreview();
   const actions = $("ws-actions");
   if (actions) actions.hidden = true;
   const back = $("ws-back");
@@ -2487,6 +2956,7 @@ function showWorkspaceTab(name) {
     const body = $(`ws-${key}`);
     if (body) body.hidden = key !== name;
   }
+  if (name !== "chat") hidePromptPreview();
   if (name === "settings") guard(refreshAppSettings);
   if (name === "chat") {
     $("chat-text").focus();
@@ -2548,10 +3018,39 @@ function openHistoryFromRail() {
 }
 
 async function refreshChats() {
+  const appId = ctx.appId;
+  if (!appId) {
+    renderChatList();
+    return;
+  }
+  let loaded = false;
   try {
-    ctx.chats = await invoke("chat_list", { app_id: ctx.appId });
+    const chats = await invoke("chat_list", { app_id: appId });
+    if (ctx.appId !== appId) return;
+    ctx.chats = chats;
+    loaded = true;
   } catch (e) {
+    if (ctx.appId !== appId) return;
     ctx.chats = [];
+  }
+  if (loaded) {
+    const valid = new Set((ctx.chats || []).map((chat) => chat.id));
+    const store = unreadStore();
+    const entry = store[appId];
+    if (entry && typeof entry === "object") {
+      let changed = false;
+      for (const sessionId of Object.keys(entry)) {
+        if (!valid.has(sessionId)) {
+          delete entry[sessionId];
+          changed = true;
+        }
+      }
+      if (!Object.keys(entry).length) {
+        delete store[appId];
+        changed = true;
+      }
+      if (changed) writeStoredJson(UNREAD_KEY, store);
+    }
   }
   renderChatList();
 }
@@ -2563,6 +3062,7 @@ async function loadHistory() {
   ctx.streamingItems = [];
   $("chat-log").innerHTML = "";
   ctx.rendered = [];
+  if (ctx.appId && ctx.chatId) clearChatUnread(ctx.appId, ctx.chatId);
   renderChat(items);
   await syncBusy();
 }
@@ -2617,6 +3117,7 @@ async function newChat() {
   }
   await guard(async () => {
     const appId = ctx.appId;
+    closeMessageSearch();
     showWorkspace();
     const chat = await ensureChat().catch(() => null);
     if (!chat || ctx.appId !== appId) return;
@@ -2636,6 +3137,7 @@ async function newChat() {
 async function selectChat(sessionId) {
   if (!ctx.appId || !sessionId || sessionId === ctx.chatId) return;
   await guard(async () => {
+    closeMessageSearch();
     showWorkspace();
     await invoke("chat_select", { app_id: ctx.appId, session_id: sessionId });
     ctx.chatId = sessionId;
@@ -2659,10 +3161,7 @@ async function deleteChat(sessionId) {
   await guard(async () => {
     const info = await invoke("chat_delete", { app_id: ctx.appId, session_id: sessionId });
     ctx.chatId = info.session;
-    const pins = pinnedChatIds().filter((id) => id !== sessionId);
-    try {
-      localStorage.setItem(pinnedChatsKey(), JSON.stringify(pins));
-    } catch (_) {}
+    forgetChatLocalState(ctx.appId, sessionId);
     await refreshChats();
     await loadHistory();
     ctx.pendingPermissions = (ctx.pendingPermissions || []).filter(
@@ -2670,6 +3169,209 @@ async function deleteChat(sessionId) {
     );
     renderPermissionPrompt();
   });
+}
+
+/* ---------- history manager ---------- */
+
+function historyUpdatedLabel(updated) {
+  const stamp = Number(updated) < 1e12 ? Number(updated) * 1000 : Number(updated);
+  const date = new Date(stamp);
+  if (Number.isNaN(date.getTime())) return "";
+  return date.toLocaleString("ru-RU", {
+    day: "2-digit",
+    month: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
+
+function historyVisibleChats() {
+  const query = (ctx.historyQuery || "").trim().toLowerCase();
+  const archived = archivedChatIds(ctx.appId);
+  const showArchived = !$("history-show-archived") || $("history-show-archived").checked;
+  return (ctx.chats || []).filter(
+    (chat) =>
+      (showArchived || !archived.has(chat.id)) &&
+      (!query || String(chat.title || "").toLowerCase().includes(query)),
+  );
+}
+
+function renderHistoryManager() {
+  const list = $("history-list");
+  if (!list) return;
+  const chats = historyVisibleChats();
+  const archived = archivedChatIds(ctx.appId);
+  const pinned = new Set(pinnedChatIds());
+  list.innerHTML = "";
+  for (const chat of chats) {
+    const row = document.createElement("label");
+    row.className = "history-row";
+    const check = document.createElement("input");
+    check.type = "checkbox";
+    check.dataset.historyChat = chat.id;
+    check.checked = ctx.historySelection.has(chat.id);
+    check.addEventListener("change", () => {
+      if (check.checked) ctx.historySelection.add(chat.id);
+      else ctx.historySelection.delete(chat.id);
+      renderHistoryManager();
+    });
+    const meta = document.createElement("span");
+    meta.className = "history-meta";
+    const title = document.createElement("span");
+    title.className = "history-title";
+    title.textContent = chat.title || chat.id;
+    const sub = document.createElement("span");
+    sub.className = "history-sub";
+    const flags = [];
+    if (pinned.has(chat.id)) flags.push("закреплён");
+    if (archived.has(chat.id)) flags.push("архив");
+    if (isChatUnread(ctx.appId, chat.id)) flags.push("непрочитан");
+    sub.textContent = [historyUpdatedLabel(chat.updated), ...flags].filter(Boolean).join(" · ");
+    meta.appendChild(title);
+    meta.appendChild(sub);
+    const unreadNow = isChatUnread(ctx.appId, chat.id);
+    const dot = document.createElement("span");
+    dot.className = "chat-unread-dot";
+    dot.hidden = !unreadNow;
+    row.appendChild(check);
+    row.appendChild(meta);
+    row.appendChild(dot);
+    list.appendChild(row);
+  }
+  if (!chats.length) {
+    const empty = document.createElement("p");
+    empty.className = "muted small hist-empty";
+    empty.textContent = ctx.chats.length ? "Ничего не найдено" : "Истории пока нет";
+    list.appendChild(empty);
+  }
+  const selectAll = $("history-select-all");
+  if (selectAll) {
+    const selectedVisible = chats.filter((chat) => ctx.historySelection.has(chat.id)).length;
+    selectAll.checked = chats.length > 0 && selectedVisible === chats.length;
+    selectAll.indeterminate = selectedVisible > 0 && selectedVisible < chats.length;
+  }
+  const count = $("history-count");
+  if (count) count.textContent = `${ctx.historySelection.size} выбрано`;
+  const hasSelection = ctx.historySelection.size > 0;
+  for (const id of ["history-pin", "history-unpin", "history-archive", "history-unarchive", "history-delete"]) {
+    const button = $(id);
+    if (button) button.disabled = !hasSelection;
+  }
+  const clear = $("history-clear");
+  if (clear) clear.disabled = !(ctx.chats || []).length;
+}
+
+function openHistoryManager() {
+  if (!ctx.appId) return;
+  if (!(ctx.chats || []).length) {
+    guard(async () => {
+      await refreshChats();
+      if (ctx.appId) openHistoryManagerNow();
+    });
+    return;
+  }
+  openHistoryManagerNow();
+}
+
+function openHistoryManagerNow() {
+  ctx.historySelection = new Set();
+  ctx.historyQuery = "";
+  const input = $("history-search-input");
+  if (input) input.value = "";
+  const showArchived = $("history-show-archived");
+  if (showArchived) showArchived.checked = true;
+  const overlay = $("history-overlay");
+  if (overlay) overlay.hidden = false;
+  renderHistoryManager();
+  if (input) input.focus();
+}
+
+function closeHistoryManager() {
+  const overlay = $("history-overlay");
+  if (overlay) overlay.hidden = true;
+  ctx.historySelection = new Set();
+}
+
+function historySelectedIds() {
+  return [...ctx.historySelection];
+}
+
+function historySetPinned(pinned) {
+  const selected = historySelectedIds();
+  if (!selected.length) return;
+  const set = new Set(pinnedChatIds());
+  for (const id of selected) {
+    if (pinned) set.add(id);
+    else set.delete(id);
+  }
+  try {
+    localStorage.setItem(pinnedChatsKey(), JSON.stringify([...set]));
+  } catch (_) {}
+  renderChatList();
+  renderHistoryManager();
+  toast(pinned ? "Чаты закреплены" : "Чаты откреплены");
+}
+
+function historySetArchived(archived) {
+  const selected = historySelectedIds();
+  if (!selected.length) return;
+  for (const id of selected) {
+    setChatArchived(ctx.appId, id, archived);
+    if (archived) forgetChatUnread(ctx.appId, id);
+  }
+  updateUnreadBadges();
+  renderChatList();
+  renderHistoryManager();
+  toast(archived ? "Чаты отправлены в архив" : "Чаты возвращены из архива");
+}
+
+async function historyDeleteSelected(ids, skipConfirm) {
+  const selected = ids == null ? historySelectedIds() : ids;
+  if (!selected.length) return;
+  if (!skipConfirm) {
+    const ok = await askConfirm({
+      title: "Удалить выбранные чаты?",
+      message: `Будет удалено чатов: ${selected.length}. Действие необратимо.`,
+      confirmLabel: "Удалить",
+      danger: true,
+    });
+    if (!ok) return;
+  }
+  await guard(async () => {
+    const problems = [];
+    for (const id of selected) {
+      try {
+        const info = await invoke("chat_delete", { app_id: ctx.appId, session_id: id });
+        ctx.chatId = info.session;
+        forgetChatLocalState(ctx.appId, id);
+        ctx.pendingPermissions = (ctx.pendingPermissions || []).filter(
+          (item) => item.session_id !== id,
+        );
+        ctx.historySelection.delete(id);
+      } catch (e) {
+        problems.push(`${id}: ${e}`);
+      }
+    }
+    await refreshChats();
+    await loadHistory();
+    renderHistoryManager();
+    renderPermissionPrompt();
+    if (problems.length) toast(`Не удалось удалить: ${problems.length}`, true);
+    else toast(`Удалено чатов: ${selected.length}`);
+  });
+}
+
+async function historyClearAll() {
+  if (!(ctx.chats || []).length) return;
+  const ok = await askConfirm({
+    title: "Очистить всю историю?",
+    message: `Будут удалены все диалоги (${ctx.chats.length}). Действие необратимо.`,
+    confirmLabel: "Очистить",
+    danger: true,
+  });
+  if (!ok) return;
+  ctx.historySelection = new Set((ctx.chats || []).map((chat) => chat.id));
+  await historyDeleteSelected([...ctx.historySelection], true);
 }
 
 const MAX_ATTACHMENTS = 3;
@@ -2880,6 +3582,108 @@ function beginEdit(item) {
 function cancelEdit() {
   ctx.editTarget = null;
   showEditBanner(false);
+}
+
+/* ---------- prompt templates ---------- */
+
+function renderTemplatesPop() {
+  const list = $("chat-templates-list");
+  const empty = $("chat-templates-empty");
+  if (!list) return;
+  list.innerHTML = "";
+  const templates = ctx.templates || [];
+  if (empty) empty.hidden = templates.length > 0;
+  for (const template of templates) {
+    const row = document.createElement("div");
+    row.className = "template-row";
+    const insert = document.createElement("button");
+    insert.type = "button";
+    insert.className = "chat-pop-item template-insert";
+    insert.dataset.templateId = template.id;
+    insert.innerHTML =
+      `<span class="chat-pop-title">${esc(template.name)}</span>` +
+      `<em>${esc(String(template.text).replace(/\s+/g, " ").slice(0, 90))}</em>`;
+    const remove = document.createElement("button");
+    remove.type = "button";
+    remove.className = "template-del";
+    remove.dataset.templateDelete = template.id;
+    remove.title = "Удалить шаблон";
+    remove.setAttribute("aria-label", `Удалить шаблон ${template.name}`);
+    remove.textContent = "×";
+    row.appendChild(insert);
+    row.appendChild(remove);
+    list.appendChild(row);
+  }
+}
+
+function openTemplatesPop() {
+  const pop = $("chat-templates-pop");
+  const button = $("chat-templates-btn");
+  if (!pop || !button) return;
+  loadTemplates();
+  renderTemplatesPop();
+  closeChatPops("chat-templates-pop");
+  placeChatPop(pop, button, false);
+  button.setAttribute("aria-expanded", "true");
+  const name = $("template-name");
+  if (name) name.focus();
+}
+
+function closeTemplatesPop() {
+  const pop = $("chat-templates-pop");
+  const button = $("chat-templates-btn");
+  if (pop) pop.hidden = true;
+  if (button) button.setAttribute("aria-expanded", "false");
+}
+
+function insertTemplate(text) {
+  const textarea = $("chat-text");
+  if (!textarea) return;
+  const value = String(text || "");
+  const start = textarea.selectionStart == null ? textarea.value.length : textarea.selectionStart;
+  const end = textarea.selectionEnd == null ? textarea.value.length : textarea.selectionEnd;
+  const before = textarea.value.slice(0, start);
+  const after = textarea.value.slice(end);
+  const spacer = before && !/\s$/.test(before) ? "\n\n" : "";
+  textarea.value = `${before}${spacer}${value}${after}`;
+  const caret = before.length + spacer.length + value.length;
+  textarea.focus();
+  textarea.setSelectionRange(caret, caret);
+  autosizeComposer();
+  closeTemplatesPop();
+}
+
+function saveCurrentTemplate() {
+  const textarea = $("chat-text");
+  const nameInput = $("template-name");
+  if (!textarea || !nameInput) return;
+  const text = textarea.value.trim();
+  if (!text) {
+    toast("В поле ввода нет текста для шаблона", true);
+    return;
+  }
+  const name =
+    nameInput.value.trim() || text.split(/\r?\n/)[0].trim().slice(0, 48) || "Без названия";
+  loadTemplates();
+  const existing = (ctx.templates || []).find(
+    (item) => item.name.toLowerCase() === name.toLowerCase(),
+  );
+  if (existing) {
+    existing.text = text;
+    toast(`Шаблон обновлён: ${name}`);
+  } else {
+    ctx.templates.push({ id: `tpl-${Date.now()}`, name, text });
+    toast(`Шаблон сохранён: ${name}`);
+  }
+  persistTemplates();
+  nameInput.value = "";
+  renderTemplatesPop();
+}
+
+function deleteTemplate(id) {
+  ctx.templates = (ctx.templates || []).filter((item) => item.id !== id);
+  persistTemplates();
+  renderTemplatesPop();
 }
 
 /// Reverts the message and everything after it, then reloads history so the
@@ -3157,7 +3961,7 @@ function bindChatEvents() {
     if (payload.session && payload.session !== ctx.chatId) return;
     if (!ctx.acceptStream) return;
     ctx.streamingItems = payload.items || [];
-    renderChat([...(ctx.chatItems || []), ...ctx.streamingItems]);
+    renderChat([...(ctx.chatItems || []), ...ctx.streamingItems], true);
   });
   listen("chat://update", (event) => {
     const payload = event.payload || {};
@@ -3190,6 +3994,7 @@ function bindChatEvents() {
         ctx.chat = null;
       }
       refreshChats();
+      if (ctx.search && ctx.search.query) applyMessageSearch();
       guard(maybeAutoCompact);
     }
   });
@@ -3247,6 +4052,25 @@ function bindChatEvents() {
     toast(
       `Сбой шлюза/модели, повторяю ${payload.attempt}/${payload.max_attempts} через ${seconds} с…`,
     );
+  });
+}
+
+/// Background turns keep running after the user switches app or chat. Mark the
+/// session unread when it finishes or publishes a new history snapshot while the
+/// user is looking at something else.
+function bindUnreadEvents() {
+  const listen = window.__TAURI__ && window.__TAURI__.event && window.__TAURI__.event.listen;
+  if (!listen) return;
+  const markIfBackground = (payload) => {
+    if (!payload || !payload.app_id || !payload.session) return;
+    if (payload.app_id === ctx.appId && payload.session === ctx.chatId) return;
+    markChatUnread(payload.app_id, payload.session);
+  };
+  listen("chat://update", (event) => markIfBackground(event.payload || {}));
+  listen("chat://busy", (event) => {
+    const payload = event.payload || {};
+    if (payload.busy) return;
+    markIfBackground(payload);
   });
 }
 
@@ -4271,12 +5095,12 @@ function renderModelMenu() {
 }
 
 function closeChatPops(except) {
-  for (const id of ["chat-context-popover", "chat-model-pop", "chat-reasoning-pop"]) {
+  for (const id of ["chat-context-popover", "chat-model-pop", "chat-reasoning-pop", "chat-templates-pop"]) {
     if (id === except) continue;
     const pop = $(id);
     if (pop) pop.hidden = true;
   }
-  for (const id of ["chat-context", "chat-model-btn", "chat-reasoning-btn"]) {
+  for (const id of ["chat-context", "chat-model-btn", "chat-reasoning-btn", "chat-templates-btn"]) {
     if (id === except) continue;
     const chip = $(id);
     if (chip) chip.setAttribute("aria-expanded", "false");
@@ -4982,6 +5806,21 @@ function bind() {
 
   document.addEventListener("keydown", (event) => {
     if (event.key === "Escape") {
+      const historyOverlay = $("history-overlay");
+      if (historyOverlay && !historyOverlay.hidden) {
+        closeHistoryManager();
+        return;
+      }
+      const searchBar = $("chat-search-bar");
+      if (searchBar && !searchBar.hidden) {
+        closeMessageSearch();
+        return;
+      }
+      const templatesPop = $("chat-templates-pop");
+      if (templatesPop && !templatesPop.hidden) {
+        closeTemplatesPop();
+        return;
+      }
       const modelPop = $("chat-model-pop");
       if (modelPop && !modelPop.hidden) {
         closeModelMenu();
@@ -5179,12 +6018,15 @@ function bind() {
       event.target.closest("#chat-model-pop") ||
       event.target.closest("#chat-model-btn") ||
       event.target.closest("#chat-reasoning-pop") ||
-      event.target.closest("#chat-reasoning-btn")
+      event.target.closest("#chat-reasoning-btn") ||
+      event.target.closest("#chat-templates-pop") ||
+      event.target.closest("#chat-templates-btn")
     ) {
       return;
     }
     closeModelMenu();
     closeReasoningMenu();
+    closeTemplatesPop();
   });
   $("secret-save").addEventListener("click", saveSecret);
   $("secret-refresh").addEventListener("click", refreshSecrets);
@@ -5595,11 +6437,188 @@ async function refreshPlatformInfo() {
   return info;
 }
 
+function bindMessageSearchUi() {
+  const bar = $("chat-search-bar");
+  const input = $("chat-search-input");
+  const toggle = $("chat-search-toggle");
+  if (!bar || !input || !toggle) return;
+  toggle.addEventListener("click", (event) => {
+    event.stopPropagation();
+    if (bar.hidden) openMessageSearch();
+    else closeMessageSearch();
+  });
+  input.addEventListener("input", () => {
+    clearTimeout(ctx.searchTimer);
+    ctx.searchTimer = setTimeout(() => runMessageSearch(true), 120);
+  });
+  input.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      event.stopPropagation();
+      setActiveMessageSearchHit((ctx.search?.active || 0) + (event.shiftKey ? -1 : 1), true);
+    } else if (event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
+      closeMessageSearch();
+    }
+  });
+  $("chat-search-prev").addEventListener("click", () =>
+    setActiveMessageSearchHit((ctx.search?.active || 0) - 1, true),
+  );
+  $("chat-search-next").addEventListener("click", () =>
+    setActiveMessageSearchHit((ctx.search?.active || 0) + 1, true),
+  );
+  $("chat-search-close").addEventListener("click", closeMessageSearch);
+  document.addEventListener(
+    "keydown",
+    (event) => {
+      if ((event.ctrlKey || event.metaKey) && String(event.key).toLowerCase() === "f") {
+        const chatBody = $("ws-chat");
+        if (!ctx.appId || !chatBody || chatBody.hidden) return;
+        event.preventDefault();
+        openMessageSearch();
+      }
+    },
+    true,
+  );
+}
+
+function bindPromptNavUi() {
+  const rail = $("chat-prompt-nav");
+  const preview = $("chat-prompt-preview");
+  const log = $("chat-log");
+  if (!rail || !preview || !log) return;
+  let hideTimer = null;
+  const scheduleHide = () => {
+    clearTimeout(hideTimer);
+    hideTimer = setTimeout(() => {
+      if (preview.matches(":hover")) return;
+      hidePromptPreview();
+    }, 120);
+  };
+  rail.addEventListener("mouseover", (event) => {
+    const pin = event.target.closest("[data-prompt-index]");
+    if (!pin) return;
+    clearTimeout(hideTimer);
+    showPromptPreview(pin);
+  });
+  rail.addEventListener("mouseout", (event) => {
+    const to = event.relatedTarget;
+    if (to && to.closest && to.closest("#chat-prompt-preview")) return;
+    scheduleHide();
+  });
+  rail.addEventListener("focusin", (event) => {
+    const pin = event.target.closest("[data-prompt-index]");
+    if (pin) showPromptPreview(pin);
+  });
+  rail.addEventListener("click", (event) => {
+    const pin = event.target.closest("[data-prompt-index]");
+    if (!pin) return;
+    event.preventDefault();
+    scrollToPromptIndex(Number(pin.dataset.promptIndex));
+  });
+  preview.addEventListener("mouseenter", () => clearTimeout(hideTimer));
+  preview.addEventListener("mouseleave", scheduleHide);
+  preview.addEventListener("click", (event) => {
+    if (event.target.closest("[data-prompt-prev]")) {
+      event.preventDefault();
+      navigatePromptPreview(-1);
+      return;
+    }
+    if (event.target.closest("[data-prompt-next]")) {
+      event.preventDefault();
+      navigatePromptPreview(1);
+    }
+  });
+  log.addEventListener("scroll", schedulePromptNavActive, { passive: true });
+  window.addEventListener("resize", () => {
+    schedulePromptNavActive();
+    hidePromptPreview();
+  });
+  document.addEventListener("click", (event) => {
+    if (event.target.closest("#chat-prompt-nav, #chat-prompt-preview")) return;
+    hidePromptPreview();
+  });
+}
+
+function bindTemplatesUi() {
+  const button = $("chat-templates-btn");
+  const pop = $("chat-templates-pop");
+  if (!button || !pop) return;
+  button.addEventListener("click", (event) => {
+    event.stopPropagation();
+    if (pop.hidden) openTemplatesPop();
+    else closeTemplatesPop();
+  });
+  pop.addEventListener("click", (event) => {
+    const remove = event.target.closest("[data-template-delete]");
+    if (remove) {
+      event.stopPropagation();
+      deleteTemplate(remove.dataset.templateDelete);
+      return;
+    }
+    const insert = event.target.closest("[data-template-id]");
+    if (insert) {
+      event.stopPropagation();
+      const template = (ctx.templates || []).find((item) => item.id === insert.dataset.templateId);
+      if (template) insertTemplate(template.text);
+    }
+  });
+  const save = $("template-save-btn");
+  if (save) {
+    save.addEventListener("click", (event) => {
+      event.stopPropagation();
+      saveCurrentTemplate();
+    });
+  }
+  const name = $("template-name");
+  if (name) {
+    name.addEventListener("keydown", (event) => {
+      if (event.key === "Enter") {
+        event.preventDefault();
+        saveCurrentTemplate();
+      }
+    });
+  }
+}
+
+function bindHistoryUi() {
+  $("history-manage").addEventListener("click", openHistoryManager);
+  $("history-close").addEventListener("click", closeHistoryManager);
+  $("history-overlay").addEventListener("mousedown", (event) => {
+    if (event.target === $("history-overlay")) closeHistoryManager();
+  });
+  $("history-search-input").addEventListener("input", () => {
+    ctx.historyQuery = $("history-search-input").value;
+    renderHistoryManager();
+  });
+  $("history-show-archived").addEventListener("change", renderHistoryManager);
+  $("history-select-all").addEventListener("change", (event) => {
+    const visible = historyVisibleChats();
+    for (const chat of visible) {
+      if (event.target.checked) ctx.historySelection.add(chat.id);
+      else ctx.historySelection.delete(chat.id);
+    }
+    renderHistoryManager();
+  });
+  $("history-pin").addEventListener("click", () => historySetPinned(true));
+  $("history-unpin").addEventListener("click", () => historySetPinned(false));
+  $("history-archive").addEventListener("click", () => historySetArchived(true));
+  $("history-unarchive").addEventListener("click", () => historySetArchived(false));
+  $("history-delete").addEventListener("click", () => historyDeleteSelected());
+  $("history-clear").addEventListener("click", () => historyClearAll());
+}
+
 async function init() {
   initTheme();
   bind();
   bindChatEvents();
+  bindUnreadEvents();
   bindPermissionUi();
+  bindMessageSearchUi();
+  bindPromptNavUi();
+  bindTemplatesUi();
+  bindHistoryUi();
   try {
     setSidebarCollapsed(localStorage.getItem(SIDEBAR_KEY) === "1");
   } catch (_) {}

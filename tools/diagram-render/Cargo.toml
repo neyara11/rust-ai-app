@@ -2,7 +2,7 @@
 name = "diagram-render"
 version = "0.1.0"
 edition = "2021"
-description = "Offline Mermaid and chart renderer for the office-writer package"
+description = "Offline Mermaid, chart and draw.io generator for the office-writer package"
 license = "UNLICENSED"
 publish = false
 

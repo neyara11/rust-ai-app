@@ -116,6 +116,109 @@ try {
   await page.waitForSelector('.diagram-block[data-diagram="mermaid"] svg', { timeout: 15000 });
   await page.waitForSelector('.diagram-block[data-diagram="chart"] canvas', { timeout: 15000 });
 
+  // Prompt navigator: one pin per user message, hover preview, click target.
+  assert(
+    (await page.locator("#chat-prompt-nav .prompt-pin").count()) > 0,
+    "prompt navigator did not render pins",
+  );
+  await page.locator("#chat-prompt-nav .prompt-pin").first().hover();
+  assert(
+    await page.locator("#chat-prompt-preview").isVisible(),
+    "prompt navigator preview did not open on hover",
+  );
+
+  // In-chat search: highlight matches and navigate.
+  await page.click("#chat-search-toggle");
+  await page.fill("#chat-search-input", "report");
+  await page.waitForFunction(
+    () => document.querySelectorAll("#chat-log mark.msg-search-hit").length > 0,
+  );
+  assert(
+    !(await page.locator("#chat-search-count").textContent()).startsWith("0/"),
+    "message search did not count matches",
+  );
+  await page.click("#chat-search-next");
+  await page.click("#chat-search-close");
+  assert(await page.locator("#chat-search-bar").isHidden(), "message search did not close");
+
+  // Prompt templates: save the composer text, insert it, then delete it.
+  await page.fill("#chat-text", "Шаблонный запрос для проверки");
+  await page.click("#chat-templates-btn");
+  await page.fill("#template-name", "Smoke template");
+  await page.click("#template-save-btn");
+  await page.waitForFunction(() =>
+    [...document.querySelectorAll("#chat-templates-list .chat-pop-title")].some((el) =>
+      el.textContent.includes("Smoke template"),
+    ),
+  );
+  await page.locator("#chat-templates-list .template-insert").first().click();
+  assert(
+    (await page.inputValue("#chat-text")).includes("Шаблонный запрос для проверки"),
+    "template was not inserted into the composer",
+  );
+  await page.click("#chat-templates-btn");
+  await page.locator("#chat-templates-list .template-del").first().click();
+  await page.fill("#chat-text", "");
+  await page.click("#chat-templates-btn");
+
+  // History manager is a separate panel, not inline selection in the sidebar.
+  await page.click("#history-manage");
+  await page.waitForSelector("#history-overlay:not([hidden])");
+  assert(
+    (await page.locator("#history-list .history-row").count()) > 0,
+    "history manager did not list chats",
+  );
+  await page.click("#history-close");
+  assert(await page.locator("#history-overlay").isHidden(), "history manager did not close");
+
+  // Archive hides chats from the sidebar; unarchive restores them.
+  await page.click("#history-manage");
+  await page.click("#history-select-all");
+  await page.click("#history-archive");
+  await page.click("#history-close");
+  assert(
+    (await page.locator("#chat-list .chat-item").count()) === 0,
+    "archived chats are still visible in the sidebar",
+  );
+  await page.click("#history-manage");
+  await page.click("#history-select-all");
+  await page.click("#history-unarchive");
+  await page.click("#history-close");
+  assert(
+    (await page.locator("#chat-list .chat-item").count()) > 0,
+    "unarchived chats did not return to the sidebar",
+  );
+
+  // Deleting a chat from the history panel removes it and keeps a valid current chat.
+  await page.click("#chat-new");
+  await page.waitForFunction(() => ctx.chats && ctx.chats.length >= 2);
+  const newChatId = await page.evaluate(() => ctx.chatId);
+  await page.click("#history-manage");
+  await page.evaluate((id) => {
+    ctx.historySelection = new Set([id]);
+    renderHistoryManager();
+  }, newChatId);
+  await page.click("#history-delete");
+  await page.waitForSelector("#confirm-overlay:not([hidden])");
+  await page.click("#confirm-ok");
+  await page.waitForFunction(
+    (id) => !(ctx.chats || []).some((chat) => chat.id === id),
+    newChatId,
+  );
+  await page.click("#history-close");
+  assert(
+    (await page.locator("#chat-list .chat-item").count()) > 0,
+    "deleting from the history panel removed every chat",
+  );
+
+  // Unread badge is driven by the background-completion store.
+  await page.evaluate(() => markChatUnread("doc-writer", "ses-unread-smoke"));
+  assert(
+    await page.locator("#ws-unread-badge").isVisible(),
+    "unread badge did not appear",
+  );
+  await page.evaluate(() => clearChatUnread("doc-writer", "ses-unread-smoke"));
+
   // Opening settings over a chat and closing it must return to the chat, not
   // drop the user to the catalog while the sidebar still lists its history.
   await page.click('.side-nav .tab[data-tab="settings"]');
@@ -227,6 +330,47 @@ try {
     () => document.querySelector("#toast")?.textContent.includes(".png"),
     null,
     { timeout: 5000 },
+  );
+
+  // Wide diagrams must scale down to the canvas instead of overflowing/clipping.
+  const wideFit = await page.evaluate(async () => {
+    const host = document.createElement("div");
+    host.id = "wide-diagram-probe";
+    host.style.width = "700px";
+    host.innerHTML = renderMarkdown(
+      "```mermaid\nflowchart LR\n  A[START] --> B{DECISION}\n  B -->|TRUE| C[ONE LONG NODE NAME]\n  B -->|FALSE| D[ANOTHER LONG NODE NAME]\n  C --> E[RESULT ONE]\n  D --> F[RESULT TWO]\n  E --> G[FINAL ONE]\n  F --> H[FINAL TWO]\n```",
+    );
+    document.body.appendChild(host);
+    enhanceDiagrams(host);
+    await new Promise((resolve, reject) => {
+      const started = Date.now();
+      const timer = setInterval(() => {
+        if (host.querySelector(".diagram-canvas svg")) {
+          clearInterval(timer);
+          resolve();
+        } else if (host.querySelector(".diagram-error")) {
+          clearInterval(timer);
+          reject(new Error(host.querySelector(".diagram-error").textContent));
+        } else if (Date.now() - started > 15000) {
+          clearInterval(timer);
+          reject(new Error("mermaid timeout"));
+        }
+      }, 100);
+    });
+    const canvas = host.querySelector(".diagram-canvas");
+    const svg = canvas.querySelector("svg");
+    const result = {
+      svgWidth: Math.round(svg.getBoundingClientRect().width),
+      canvasWidth: Math.round(canvas.getBoundingClientRect().width),
+      scrollWidth: canvas.scrollWidth,
+      clientWidth: canvas.clientWidth,
+    };
+    host.remove();
+    return result;
+  });
+  assert(
+    wideFit.svgWidth <= wideFit.canvasWidth + 1 && wideFit.scrollWidth <= wideFit.clientWidth + 1,
+    `wide mermaid diagram overflows its canvas: ${JSON.stringify(wideFit)}`,
   );
 
   const stats = await page.locator("#chat-log").textContent();
@@ -353,6 +497,24 @@ try {
     `webview navigated away from the app: ${page.url()}`,
   );
   await page.evaluate(() => document.querySelector("#link-probe")?.remove());
+
+  // ordered lists keep numbering across blank lines (loose list)
+  const orderedListHtml = await page.evaluate(() =>
+    renderMarkdown("1. Первый\n\n2. Второй\n\n3. Третий\n\n4. Четвёртый\n\n5. Пятый\n\n6. Шестой"),
+  );
+  assert(
+    (orderedListHtml.match(/<ol/g) || []).length === 1,
+    `blank-line separated ordered list split into multiple <ol>: ${orderedListHtml}`,
+  );
+  assert(
+    (orderedListHtml.match(/<li>/g) || []).length === 6,
+    `expected 6 ordered items, got: ${orderedListHtml}`,
+  );
+  const startedListHtml = await page.evaluate(() => renderMarkdown("4. Четвёртый\n5. Пятый"));
+  assert(
+    startedListHtml.includes('<ol start="4">'),
+    `ordered list must honor its first number: ${startedListHtml}`,
+  );
 
   await page.click("#chat-reasoning-btn");
   await page.waitForSelector("#chat-reasoning-pop:not([hidden])");

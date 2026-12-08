@@ -25,6 +25,7 @@
             </div>
           </div>
           <span class="version-pill" id="ws-version">v0.1.0</span>
+          <span class="badge warn" id="ws-unread-badge" title="Непрочитанные ответы" hidden>0</span>
           <span class="badge ok" id="ws-trust-badge" title="Подпись пакета проверена">подпись ок</span>
           <select id="app-switch" class="agent-pick" aria-label="Переключить приложение" hidden></select>
         </div>
@@ -119,6 +120,7 @@
             <button class="ws-tab" data-ws="tools" type="button" role="tab">Инструменты<span class="tab-counter" id="ws-tools-count">0</span></button>
             <button class="ws-tab" data-ws="settings" type="button" role="tab">Настройки</button>
           </div>
+          <button class="ghost small" id="history-manage" type="button" title="Управление историей">История</button>
           <button class="ghost small" id="ws-close" type="button">Завершить сессию</button>
         </div>
       </div>
@@ -179,7 +181,11 @@
         <!-- Chat Mode -->
         <div class="ws-body" id="ws-chat">
           <div class="chat-layout">
-            <div class="chat-log thread" id="chat-log"></div>
+            <div class="chat-log-wrap" id="chat-log-wrap">
+              <div class="chat-prompt-nav" id="chat-prompt-nav" aria-label="Навигатор промптов" hidden></div>
+              <div class="chat-prompt-preview" id="chat-prompt-preview" hidden></div>
+              <div class="chat-log thread" id="chat-log"></div>
+            </div>
 
             <div class="chat-composer-wrap composer-wrap">
               <div id="chat-permission" class="chat-permission" hidden></div>
@@ -188,6 +194,17 @@
                 <button id="chat-edit-cancel" class="ghost small" type="button">Отмена</button>
               </div>
               <div id="chat-attachments" class="chat-attachments" hidden></div>
+              <div id="chat-search-bar" class="chat-search-bar" hidden>
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+                  <circle cx="11" cy="11" r="7" />
+                  <path d="M21 21l-4.3-4.3" />
+                </svg>
+                <input id="chat-search-input" type="search" placeholder="Поиск по сообщениям" aria-label="Поиск по сообщениям" />
+                <span id="chat-search-count" class="mono small muted">0/0</span>
+                <button id="chat-search-prev" class="ghost small" type="button" title="Предыдущее совпадение" aria-label="Предыдущее совпадение">↑</button>
+                <button id="chat-search-next" class="ghost small" type="button" title="Следующее совпадение" aria-label="Следующее совпадение">↓</button>
+                <button id="chat-search-close" class="ghost small" type="button" title="Закрыть поиск" aria-label="Закрыть поиск">×</button>
+              </div>
               <div class="composer">
                 <textarea id="chat-text" rows="1" placeholder="Сообщение агенту…"></textarea>
                 <div class="c-row">
@@ -197,6 +214,18 @@
                       <path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48" />
                     </svg>
                   </label>
+                  <button class="chip icon-only" id="chat-templates-btn" type="button" title="Шаблоны промптов" aria-haspopup="dialog" aria-expanded="false">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20" />
+                      <path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z" />
+                    </svg>
+                  </button>
+                  <button class="chip icon-only" id="chat-search-toggle" type="button" title="Поиск по сообщениям (Ctrl+F)" aria-label="Поиск по сообщениям">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+                      <circle cx="11" cy="11" r="7" />
+                      <path d="M21 21l-4.3-4.3" />
+                    </svg>
+                  </button>
                   <button class="chip" id="ws-folder-open" type="button" title="Открыть рабочую папку в проводнике">
                     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true">
                       <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" />
@@ -759,6 +788,15 @@ Get-ChildItem "$env:LOCALAPPDATA\EcoAIOps\apps\*\engine\engine.pid" | Remove-Ite
     <div class="chat-pop-head">Глубина рассуждений</div>
     <div id="chat-reasoning-list"></div>
   </div>
+  <div class="chat-pop" id="chat-templates-pop" role="dialog" aria-label="Шаблоны промптов" hidden>
+    <div class="chat-pop-head">Шаблоны промптов</div>
+    <div class="template-save-row">
+      <input id="template-name" placeholder="Название нового шаблона" />
+      <button class="small" id="template-save-btn" type="button" title="Сохранить текст из поля ввода как шаблон">+</button>
+    </div>
+    <div id="chat-templates-list"></div>
+    <div class="chat-pop-empty" id="chat-templates-empty" hidden>Шаблонов пока нет. Напишите текст в поле ввода и нажмите +.</div>
+  </div>
 
   <div id="mode-overlay" class="mode-overlay" hidden>
     <div class="mode-dialog" role="dialog" aria-modal="true" aria-labelledby="mode-title">
@@ -797,6 +835,41 @@ Get-ChildItem "$env:LOCALAPPDATA\EcoAIOps\apps\*\engine\engine.pid" | Remove-Ite
       <div class="confirm-actions">
         <button class="ghost" id="confirm-cancel" type="button">Отмена</button>
         <button class="pri" id="confirm-ok" type="button">Подтвердить</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="history-overlay" class="mode-overlay history-overlay" hidden>
+    <div class="mode-dialog history-dialog" role="dialog" aria-modal="true" aria-labelledby="history-title">
+      <div class="history-head">
+        <div>
+          <div class="eyebrow">ИСТОРИЯ ДИАЛОГОВ</div>
+          <h1 id="history-title">Управление историей</h1>
+        </div>
+        <button class="sheet-close" id="history-close" type="button" title="Закрыть (Esc)" aria-label="Закрыть управление историей">×</button>
+      </div>
+      <div class="history-toolbar">
+        <label class="history-search">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+            <circle cx="11" cy="11" r="7" />
+            <path d="M21 21l-4.3-4.3" />
+          </svg>
+          <input id="history-search-input" type="search" placeholder="Поиск по названию" aria-label="Поиск по истории" />
+        </label>
+        <label class="check-row"><input id="history-show-archived" type="checkbox" checked /><span>Показывать архив</span></label>
+      </div>
+      <div class="history-list-head">
+        <label class="check-row"><input id="history-select-all" type="checkbox" /><span>Выбрать все</span></label>
+        <span id="history-count" class="muted small">0 выбрано</span>
+      </div>
+      <div id="history-list" class="history-list"></div>
+      <div class="history-actions">
+        <button class="ghost small" id="history-pin" type="button">Закрепить</button>
+        <button class="ghost small" id="history-unpin" type="button">Открепить</button>
+        <button class="ghost small" id="history-archive" type="button">В архив</button>
+        <button class="ghost small" id="history-unarchive" type="button">Из архива</button>
+        <button class="ghost small danger-hover" id="history-delete" type="button">Удалить</button>
+        <button class="ghost small danger-hover" id="history-clear" type="button">Очистить всё</button>
       </div>
     </div>
   </div>
