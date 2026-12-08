@@ -60,7 +60,9 @@ if (-not $SkipSign) {
         Remove-Item -LiteralPath $cer -Force -ErrorAction SilentlyContinue
     }
 
-    $override = @{ bundle = @{ windows = @{ certificateThumbprint = $Thumbprint } } } |
+    $signScript = Join-Path $repo "tools\sign-bundle.ps1"
+    $env:ECO_SIGN_THUMBPRINT = $Thumbprint
+    $override = @{ bundle = @{ windows = @{ signCommand = "powershell -NoProfile -ExecutionPolicy Bypass -File $signScript %1" } } } |
         ConvertTo-Json -Depth 5 -Compress
     $overridePath = Join-Path $env:TEMP ("eco-tauri-sign-" + $Thumbprint + ".json")
     [System.IO.File]::WriteAllText($overridePath, $override, (New-Object System.Text.UTF8Encoding($false)))
