@@ -1438,6 +1438,11 @@ fn provider_configs(
             if let Some(name) = model.name.as_deref().filter(|name| !name.trim().is_empty()) {
                 entry["name"] = json!(name);
             }
+            // Per-model headers win over opencode's own `User-Agent`
+            // (`opencode/<ver>`). Provider-level `options.headers` reaches the
+            // request too, but opencode sets its UA per request and overrides
+            // it; the model-level block is merged after that and keeps our UA.
+            entry["headers"] = headers.clone();
             models.insert(model.id.clone(), entry);
         }
 
@@ -3972,12 +3977,23 @@ mod tests {
         let (config, _, _, _) =
             build_config(&app, &cfg, &secrets, &gateway, &home, &token, "user", None).unwrap();
 
+        let ua = json!(format!(
+            "ECO-AIOps/{} file-notes/0.1.0",
+            env!("CARGO_PKG_VERSION")
+        ));
         assert_eq!(
             config["provider"]["gw"]["options"]["headers"]["User-Agent"],
-            json!(format!(
-                "ECO-AIOps/{} file-notes/0.1.0",
-                env!("CARGO_PKG_VERSION")
-            ))
+            ua
+        );
+        // Provider-level headers alone are overridden by opencode's per-request
+        // `User-Agent`; the model block is what survives on the wire.
+        assert_eq!(
+            config["provider"]["gw"]["models"]["test-model"]["headers"]["User-Agent"],
+            ua
+        );
+        assert_eq!(
+            config["provider"]["gw"]["models"]["test-model"]["headers"]["X-Agent-Id"],
+            json!("file-notes/0.1.0")
         );
 
         let _ = std::fs::remove_dir_all(home);

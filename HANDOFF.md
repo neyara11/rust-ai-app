@@ -1093,9 +1093,12 @@ allowlist (версии/revoked/TTL/две подписи) и ротация anc
   `"User-Agent": format!("ECO-AIOps/{} {}/{}", env!("CARGO_PKG_VERSION"), app.app_id, app.version)`.
   Версия платформы — только `env!("CARGO_PKG_VERSION")` (в `build_config` `app` —
   это `manifest::Manifest` мини-аппа, его `app.version` версией платформы не является).
-  Эти headers уходят в `provider.<id>.options.headers` (`engine.rs:1417-1423`);
-  opencode мержит `model.headers` после своего `User-Agent`, поэтому наш
-  переопределяет `opencode/<ver>`, а `@ai-sdk/provider-utils` дописывает свои суффиксы.
+  Важно: только `provider.<id>.options.headers` недостаточно. opencode на каждый
+  запрос сам ставит `User-Agent: opencode/<ver>` и он перекрывает provider-level;
+  итог — `opencode/<ver> ai-sdk/provider-utils/<v> runtime/bun/<v>` (так и было на
+  стенде). Наши заголовки должны лежать в `provider.<id>.models.<model>.headers`:
+  opencode мержит model-level headers уже после своего `User-Agent`, поэтому наш
+  UA выигрывает, а `@ai-sdk/provider-utils` дописывает свои суффиксы.
 - Ожидаемо для платформы 0.8.1 и пакета `file-notes` 0.1.0:
   `ECO-AIOps/0.8.1 file-notes/0.1.0 ai-sdk/provider-utils/4.0.23 runtime/bun/1.4.4`.
   Хвост `ai-sdk/provider-utils/... runtime/bun/...` задаётся сборкой opencode 1.19.5
@@ -1113,9 +1116,11 @@ allowlist (версии/revoked/TTL/две подписи) и ротация anc
   unit-тест на `build_config` (UA содержит `ECO-AIOps/<platform_version>` и
   `<app_id>/<app_version>`) и e2e-запрос с проверкой `user_agent` в логах шлюза.
 - Сделано: `user_agent()` в `engine.rs` собирает строку из
-  `env!("CARGO_PKG_VERSION")`, `app.app_id` и `app.version`; заголовок добавлен
-  в `provider.<id>.options.headers` в `build_config`. Unit-тест
-  `provider_headers_carry_platform_and_app_user_agent` проверяет итоговый конфиг.
+  `env!("CARGO_PKG_VERSION")`, `app.app_id` и `app.version`; заголовки продублированы
+  в `provider.<id>.options.headers` и в `provider.<id>.models.<model>.headers`
+  (`build_config`). Проверено на движке 1.19.5 локальным эхо-сервером: provider-only
+  даёт `opencode/1.19.5 ...`, model-level — ожидаемый `ECO-AIOps/<ver> <app>/<ver> ...`.
+  Unit-тест `provider_headers_carry_platform_and_app_user_agent` проверяет оба места.
 - Осталось для эксплуатации: e2e-проверка, что шлюз не срезает UA и корректно
   парсит `<app_id>/<app_version>` (вне кода платформы).
 
