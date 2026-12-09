@@ -139,7 +139,19 @@ pub struct Manifest {
 
 pub const MAX_DESCRIPTION_CHARS: usize = 160;
 
+/// Relative path of a packaged skill as it appears in `manifest.hashes`.
+pub fn skill_rel(name: &str) -> String {
+    format!("skills/{name}/SKILL.md")
+}
+
 impl Manifest {
+    /// True when the signed manifest covers `skills/<name>/SKILL.md`. Every
+    /// skill reader goes through this rule so the engine and the gateway
+    /// cannot drift on what counts as a signed skill.
+    pub fn covers_skill(&self, name: &str) -> bool {
+        self.hashes.contains_key(&skill_rel(name))
+    }
+
     /// Trimmed, control-character-free description for the catalog card.
     pub fn clean_description(&self) -> Option<String> {
         let raw = self.description.as_deref()?.trim();
@@ -410,7 +422,7 @@ fn verify_impl(
                 if !entry.path().is_dir() || !entry.path().join("SKILL.md").is_file() {
                     continue;
                 }
-                let rel = format!("skills/{}/SKILL.md", entry.file_name().to_string_lossy());
+                let rel = skill_rel(&entry.file_name().to_string_lossy());
                 if !manifest.hashes.contains_key(&rel) {
                     problems.push(format!("skill is not covered by hashes: {rel}"));
                 }

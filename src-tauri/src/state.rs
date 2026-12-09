@@ -7,7 +7,10 @@ use std::sync::Mutex;
 pub struct AppState {
     pub home: PathBuf,
     pub engines: Mutex<HashMap<String, Engine>>,
-    pub busy: Mutex<std::collections::HashSet<String>>,
+    /// Working chats, keyed by `app_id:session_id`, mapped to the wall-clock
+    /// start of the turn (epoch ms). Keeping the start on the backend makes the
+    /// elapsed counter survive chat/app switches and history reloads.
+    pub busy: Mutex<HashMap<String, u64>>,
     /// Apps whose engine is currently starting, so two `chat_open` calls do
     /// not spawn two sidecars for the same app.
     pub starting: Mutex<std::collections::HashSet<String>>,
@@ -27,7 +30,7 @@ impl AppState {
         Self {
             home,
             engines: Mutex::new(HashMap::new()),
-            busy: Mutex::new(std::collections::HashSet::new()),
+            busy: Mutex::new(HashMap::new()),
             starting: Mutex::new(std::collections::HashSet::new()),
             pending_permissions: Mutex::new(HashMap::new()),
             session_grants: Mutex::new(HashMap::new()),

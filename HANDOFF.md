@@ -729,8 +729,12 @@ allowlist (версии/revoked/TTL/две подписи) и ротация anc
 
 ### Найдено 2026-12-08 (чтение скилов вне манифеста)
 
-> **Статус:** не исправлено. Приоритет P1 для corporate/промэксплуатации; в local
-> последствия смягчает seal. Связано с `docs/CODE_REVIEW.md` п. 4.
+> **Статус:** исправлено 2026-12-09. `engine::skill_texts`, `proxy::has_skills` и
+> `proxy::skill_call` теперь читают только `skills/<name>/SKILL.md`, которые есть в
+> `manifest.hashes`; всё непокрытое игнорируется, `platform_skill` не листает и не
+> отдаёт такой файл. Тесты: `skills_keep_their_names_and_order`,
+> `skills_are_exposed_and_loaded_by_name` (непокрытый `skills/evil`). Связано с
+> `docs/CODE_REVIEW.md` п. 4.
 
 - **Скилы читаются по каталогу, а не по подписанному манифесту.** `engine::skill_texts`
   (`src-tauri/src/engine.rs:1784`) и `proxy::has_skills`/`skill_call` обходят

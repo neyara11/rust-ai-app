@@ -1249,10 +1249,11 @@ pub fn memory_set_enabled(
 ) -> Result<serde_json::Value> {
     manifest::parse_id(&app_id, "app")?;
     config::set_memory_enabled(&state.home, &app_id, enabled)?;
+    let prefix = format!("{app_id}:");
     let busy = state
         .busy
         .lock()
-        .map(|set| set.contains(&app_id))
+        .map(|set| set.keys().any(|key| key.starts_with(&prefix)))
         .unwrap_or(false);
     let mut applied = true;
     let mut restarted = false;
@@ -2030,15 +2031,20 @@ pub fn chat_send(
         .map_err(|e| Error::Msg(format!("live event stream is unavailable: {e}")))?;
     let stop_stream = Arc::new(AtomicBool::new(false));
 
+    let turn_started_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as u64)
+        .unwrap_or(0);
     let busy_key = format!("{}:{}", app_id, session.session_id);
     {
         let mut busy = state
             .busy
             .lock()
             .map_err(|_| Error::Msg("busy lock poisoned".to_string()))?;
-        if !busy.insert(busy_key.clone()) {
+        if busy.contains_key(&busy_key) {
             return msg("this chat is already working");
         }
+        busy.insert(busy_key.clone(), turn_started_ms);
     }
 
     let _ = app.emit(
@@ -2046,7 +2052,8 @@ pub fn chat_send(
         serde_json::json!({
             "app_id": app_id,
             "session": session.session_id,
-            "busy": true
+            "busy": true,
+            "started_at": turn_started_ms
         }),
     );
 
@@ -2126,10 +2133,6 @@ pub fn chat_send(
             text.clone()
         };
         session.title_from_first_message(&title_source);
-        let turn_started_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|elapsed| elapsed.as_millis() as u64)
-            .unwrap_or(0);
         // Every attachment is also copied into the workspace inbox, so package
         // tools (presentations, docs) can use the same file the model sees.
         let workspace = config::workspace(&home, &app_id);
@@ -2451,6 +2454,10 @@ pub fn permission_revoke_grant(
 #[derive(Debug, Serialize)]
 pub struct ChatStatus {
     pub busy: bool,
+    /// Wall-clock start of the running turn (epoch ms), so the UI can rebuild
+    /// the elapsed counter after a chat/app switch or a history reload.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<u64>,
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -2470,12 +2477,17 @@ pub fn chat_status(
                 .clone()
         }
     };
-    let busy = state
+    let key = format!("{}:{}", app_id, session);
+    let started_at = state
         .busy
         .lock()
         .map_err(|_| Error::Msg("busy lock poisoned".to_string()))?
-        .contains(&format!("{}:{}", app_id, session));
-    Ok(ChatStatus { busy })
+        .get(&key)
+        .copied();
+    Ok(ChatStatus {
+        busy: started_at.is_some(),
+        started_at,
+    })
 }
 #[tauri::command(rename_all = "snake_case")]
 pub fn chat_abort(
@@ -2498,7 +2510,7 @@ pub fn chat_abort(
     // the chat permanently "already working" and the next send is rejected.
     if let Ok(mut busy) = state.busy.lock() {
         let prefix = format!("{app_id}:");
-        busy.retain(|key| !key.starts_with(&prefix));
+        busy.retain(|key, _| !key.starts_with(&prefix));
     }
     clear_pending_for_app(&app, &app_id);
     Ok(())
@@ -2606,7 +2618,7 @@ pub async fn chat_delete(
         let state = app.state::<AppState>();
         let busy_key = format!("{}:{}", app_id, session_id);
         if let Ok(busy) = state.busy.lock() {
-            if busy.contains(&busy_key) {
+            if busy.contains_key(&busy_key) {
                 return msg("stop this chat before deleting it");
             }
         }

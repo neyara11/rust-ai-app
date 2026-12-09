@@ -401,7 +401,7 @@ const browserMock = (() => {
           data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
         };
       case "chat_status":
-        return { busy: false };
+        return { busy: false, started_at: null };
       case "chat_select":
         activeSession[args.app_id] = args.session_id;
         return { model: config.llm_model, session: args.session_id };
@@ -1652,6 +1652,42 @@ function getStartersForApp(appId) {
   ];
 }
 
+/** Human duration for long turns: `12 с`, `7м 12с`, `1ч 05м`. */
+function formatElapsed(seconds) {
+  const total = Math.max(0, Math.round(Number(seconds) || 0));
+  if (total < 60) return `${total} с`;
+  const minutes = Math.floor(total / 60);
+  const rest = total % 60;
+  if (minutes < 60) return rest ? `${minutes}м ${rest}с` : `${minutes}м`;
+  const hours = Math.floor(minutes / 60);
+  const tail = minutes % 60;
+  return tail ? `${hours}ч ${String(tail).padStart(2, "0")}м` : `${hours}ч`;
+}
+
+/** Compact wall-clock stamp: `14:32` for today, `09.12 14:32` otherwise. */
+function formatChatStamp(value) {
+  const ms = Number(value);
+  if (!ms) return "";
+  const date = new Date(ms);
+  if (Number.isNaN(date.getTime())) return "";
+  const now = new Date();
+  const sameDay =
+    date.getFullYear() === now.getFullYear() &&
+    date.getMonth() === now.getMonth() &&
+    date.getDate() === now.getDate();
+  const time = date.toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" });
+  if (sameDay) return time;
+  const day = date.toLocaleDateString("ru-RU", { day: "2-digit", month: "2-digit" });
+  return `${day} ${time}`;
+}
+
+function chatStampTitle(value) {
+  const ms = Number(value);
+  if (!ms) return "";
+  const date = new Date(ms);
+  return Number.isNaN(date.getTime()) ? "" : date.toLocaleString("ru-RU");
+}
+
 function chatItemKey(item) {
   return [
     item.role,
@@ -1663,6 +1699,7 @@ function chatItemKey(item) {
     item.tokens_out ?? "",
     item.reasoning_tokens ?? "",
     item.ms ?? "",
+    item.created_ms ?? "",
     item.tok_s ?? "",
     item.model || "",
     item.provider || "",
@@ -1711,6 +1748,15 @@ function buildChatNode(item, streaming, items, index) {
     div.className = "msg " + (item.role === "user" ? "user" : "assistant");
     div.dataset.chatIndex = String(index);
     const isImage = item.mime && item.mime.startsWith("image/");
+    const stamp = formatChatStamp(item.created_ms);
+    const appendStamp = () => {
+      if (!stamp) return;
+      const node = document.createElement("div");
+      node.className = "muted small mono";
+      node.textContent = stamp;
+      node.title = chatStampTitle(item.created_ms);
+      div.appendChild(node);
+    };
     const chip = () => {
       const node = document.createElement("div");
       node.className = "chat-attachment-chip";
@@ -1744,9 +1790,11 @@ function buildChatNode(item, streaming, items, index) {
           .catch(() => figure.replaceWith(chip()));
       }
       div.appendChild(figure);
+      appendStamp();
       return div;
     }
     div.appendChild(chip());
+    appendStamp();
     return div;
   }
 
@@ -1779,6 +1827,14 @@ function buildChatNode(item, streaming, items, index) {
   if (item.role === "user" && item.kind === "text") {
     const footer = document.createElement("div");
     footer.className = "msg-foot user-actions";
+    const stamp = formatChatStamp(item.created_ms);
+    if (stamp) {
+      const time = document.createElement("span");
+      time.className = "muted small mono";
+      time.textContent = stamp;
+      time.title = chatStampTitle(item.created_ms);
+      footer.appendChild(time);
+    }
     if (item.message_id) {
       const edit = iconButton(ICON_EDIT, "Изменить сообщение");
       edit.dataset.editMessage = String(index);
@@ -1796,6 +1852,7 @@ function buildChatNode(item, streaming, items, index) {
     footer.className = "msg-foot";
     const meta = document.createElement("span");
     meta.className = "muted small mono";
+    meta.title = chatStampTitle(item.created_ms);
     const add = (text) => {
       if (meta.childNodes.length) meta.append(" · ");
       meta.append(document.createTextNode(text));
@@ -1809,6 +1866,8 @@ function buildChatNode(item, streaming, items, index) {
       wrap.innerHTML = `${ICON_REASONING}<span>${fmtNum(value)}</span>`;
       meta.appendChild(wrap);
     };
+    const stamp = formatChatStamp(item.created_ms);
+    if (stamp) add(stamp);
     if (item.tokens_in != null) add(`↑${fmtNum(item.tokens_in)}`);
     const outputTokens =
       (Number(item.tokens_out) || 0) + (Number(item.reasoning_tokens) || 0);
@@ -1817,7 +1876,7 @@ function buildChatNode(item, streaming, items, index) {
     }
     if (item.reasoning_tokens) addReasoning(item.reasoning_tokens);
     if (item.tok_s) add(`${Math.round(item.tok_s)} tok/s`);
-    if (item.ms) add(`${(item.ms / 1000).toFixed(1)} с`);
+    if (item.ms) add(formatElapsed(item.ms / 1000));
     if (item.model) add(displayModelName(item));
     const cost = itemCost(item);
     if (cost) add(`≈${fmtCost(cost.amount, cost.currency)}`);
@@ -2510,7 +2569,7 @@ function chatError(message) {
 let busyTimer = null;
 let busyStart = 0;
 
-function setBusy(on) {
+function setBusy(on, startedAt) {
   ctx.busy = Boolean(on);
   const stop = $("chat-stop");
   const send = $("chat-send");
@@ -2523,7 +2582,10 @@ function setBusy(on) {
     send.style.display = on ? "none" : "";
   }
   if (on) {
-    busyStart = Date.now();
+    // Prefer the backend's turn start so the counter survives chat switches
+    // and history reloads; fall back to "now" for locally started work.
+    const started = Number(startedAt);
+    busyStart = Number.isFinite(started) && started > 0 ? started : Date.now();
     clearInterval(busyTimer);
     renderThinking();
     busyTimer = setInterval(renderThinking, 1000);
@@ -2553,7 +2615,9 @@ function renderThinking() {
     node.innerHTML = '<span class="spinner" aria-hidden="true"></span><span class="chat-thinking-text"></span>';
   }
   const secs = Math.max(0, Math.round((Date.now() - busyStart) / 1000));
-  node.querySelector(".chat-thinking-text").textContent = secs ? `думает… ${secs} с` : "думает…";
+  node.querySelector(".chat-thinking-text").textContent = secs
+    ? `думает… ${formatElapsed(secs)}`
+    : "думает…";
   if (log.lastElementChild !== node) log.appendChild(node);
   if (stick) log.scrollTop = log.scrollHeight;
 }
@@ -2588,7 +2652,7 @@ async function syncBusy() {
   if (!ctx.appId || !ctx.chatId) return setBusy(false);
   try {
     const status = await invoke("chat_status", { app_id: ctx.appId, session_id: ctx.chatId });
-    setBusy(Boolean(status.busy));
+    setBusy(Boolean(status.busy), status.started_at);
   } catch (e) {
     setBusy(false);
   }
@@ -3980,7 +4044,7 @@ function bindChatEvents() {
     const payload = event.payload || {};
     if (payload.app_id !== ctx.appId) return;
     if (payload.session && payload.session !== ctx.chatId) return;
-    setBusy(payload.busy);
+    setBusy(payload.busy, payload.started_at);
     if (!payload.busy) {
       ctx.acceptStream = false;
       ctx.streamingItems = [];
@@ -4608,7 +4672,7 @@ async function resetHungSessions() {
           app_id: ctx.appId,
           session_id: ctx.chatId,
         });
-        setBusy(Boolean(status.busy));
+        setBusy(Boolean(status.busy), status.started_at);
       } catch (_) {
         setBusy(false);
       }

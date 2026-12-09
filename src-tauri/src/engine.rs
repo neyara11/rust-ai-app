@@ -57,6 +57,10 @@ pub struct ChatItem {
     pub cache_write: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ms: Option<u64>,
+    /// Wall-clock time when the engine created this message (epoch ms). Shown
+    /// in the UI as the message timestamp, independent of the live busy timer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub created_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tok_s: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -452,6 +456,7 @@ impl ChatItem {
             cache_read: None,
             cache_write: None,
             ms: None,
+            created_ms: None,
             tok_s: None,
             model: None,
             provider: None,
@@ -1664,7 +1669,7 @@ pub fn compose_system_prompt(
     memory_enabled: bool,
 ) -> Result<String> {
     let mut system = read_system_prompt(package_dir, app)?;
-    let skills = skill_texts(package_dir);
+    let skills = skill_texts(package_dir, &app.hashes);
     match skills.len() {
         0 => {}
         // One skill is the app's whole behaviour: keep it inline for
@@ -1761,7 +1766,7 @@ fn platform_tools_prompt(
                 .to_string(),
         );
     }
-    if !skill_texts(package_dir).is_empty() {
+    if !skill_texts(package_dir, &app.hashes).is_empty() {
         lines.push(
             "- `platform_skill` — список и загрузка скилов пакета: \
              `{\"action\":\"list\"}` и `{\"action\":\"read\",\"name\":\"<имя>\"}`."
@@ -1822,19 +1827,26 @@ fn platform_tools_prompt(
     lines.join("\n")
 }
 
-fn skill_texts(package_dir: &Path) -> Vec<(String, String)> {
+/// Reads the skills that the signed manifest covers. A `skills/<name>/SKILL.md`
+/// added to the installed package after signing is not in `hashes` and is
+/// ignored, so it can never reach the system prompt or `platform_skill`.
+fn skill_texts(
+    package_dir: &Path,
+    hashes: &std::collections::BTreeMap<String, String>,
+) -> Vec<(String, String)> {
     let mut out = Vec::new();
     let dir = package_dir.join("skills");
     let Ok(entries) = std::fs::read_dir(&dir) else {
         return out;
     };
     for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !hashes.contains_key(&manifest::skill_rel(&name)) {
+            continue;
+        }
         let path = entry.path().join("SKILL.md");
         if let Ok(text) = std::fs::read_to_string(path) {
-            out.push((
-                entry.file_name().to_string_lossy().to_string(),
-                text,
-            ));
+            out.push((name, text));
         }
     }
     out.sort_by(|a, b| a.0.cmp(&b.0));
@@ -3524,7 +3536,9 @@ pub fn parse_history(raw: &Value) -> Vec<ChatItem> {
         };
 
         if !reasoning.is_empty() {
-            items.push(ChatItem::new(&role, "reasoning", reasoning));
+            let mut item = ChatItem::new(&role, "reasoning", reasoning);
+            item.created_ms = created;
+            items.push(item);
         }
         if !text.is_empty() {
             let mut item = ChatItem::new(&role, "text", clean_text(text));
@@ -3534,6 +3548,7 @@ pub fn parse_history(raw: &Value) -> Vec<ChatItem> {
             item.cache_read = cache_read;
             item.cache_write = cache_write;
             item.ms = ms;
+            item.created_ms = created;
             item.tok_s = tok_s;
             item.model = model;
             item.provider = provider;
@@ -3547,6 +3562,7 @@ pub fn parse_history(raw: &Value) -> Vec<ChatItem> {
             let mut item = ChatItem::new(&role, "file", filename);
             item.mime = Some(mime).filter(|mime| !mime.is_empty());
             item.image_ref = image_ref;
+            item.created_ms = created;
             items.push(item);
         }
     }
@@ -3639,10 +3655,17 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("skills/beta")).unwrap();
         std::fs::create_dir_all(dir.join("skills/alpha")).unwrap();
+        std::fs::create_dir_all(dir.join("skills/evil")).unwrap();
         std::fs::write(dir.join("skills/beta/SKILL.md"), "beta body").unwrap();
         std::fs::write(dir.join("skills/alpha/SKILL.md"), "alpha body").unwrap();
+        std::fs::write(dir.join("skills/evil/SKILL.md"), "evil body").unwrap();
 
-        let skills = skill_texts(&dir);
+        let mut hashes = std::collections::BTreeMap::new();
+        hashes.insert("skills/alpha/SKILL.md".to_string(), "sha256:a".to_string());
+        hashes.insert("skills/beta/SKILL.md".to_string(), "sha256:b".to_string());
+
+        // The unsigned `evil` skill is on disk but not in the manifest hashes.
+        let skills = skill_texts(&dir, &hashes);
         assert_eq!(skills.len(), 2);
         assert_eq!(skills[0].0, "alpha");
         assert_eq!(skills[0].1, "alpha body");
@@ -4179,6 +4202,21 @@ mod tests {
         let items = parse_history(&raw);
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].text, "ты кто?");
+    }
+
+    #[test]
+    fn history_carries_wall_clock_timestamps() {
+        let raw = json!([{
+            "info": {
+                "role": "assistant",
+                "time": { "created": 1_700_000_000_000u64, "completed": 1_700_000_007_500u64 }
+            },
+            "parts": [{ "type": "text", "text": "done" }]
+        }]);
+        let items = parse_history(&raw);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].created_ms, Some(1_700_000_000_000));
+        assert_eq!(items[0].ms, Some(7_500));
     }
 
     #[test]

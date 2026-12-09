@@ -581,16 +581,17 @@ fn has_file_scope(app: &Manifest) -> bool {
         .any(|scope| scope == "workspace")
 }
 
-/// True when the package ships one or more `skills/<name>/SKILL.md`. The
-/// gateway then exposes the platform-owned `skill` tool for progressive
-/// loading instead of pasting every skill into the system prompt.
-pub fn has_skills(package_dir: &Path) -> bool {
+/// True when the package ships one or more skills covered by the signed
+/// manifest. A `skills/<name>/SKILL.md` added after install is not in `hashes`
+/// and does not count, so the gateway neither lists nor exposes it.
+pub fn has_skills(app: &Manifest, package_dir: &Path) -> bool {
     let Ok(entries) = fs::read_dir(package_dir.join("skills")) else {
         return false;
     };
-    entries
-        .flatten()
-        .any(|entry| entry.path().join("SKILL.md").is_file())
+    entries.flatten().any(|entry| {
+        let name = entry.file_name().to_string_lossy().to_string();
+        app.covers_skill(&name) && entry.path().join("SKILL.md").is_file()
+    })
 }
 
 /// Names (without the `platform_` prefix) that the gateway exposes for an app.
@@ -602,7 +603,7 @@ pub fn gateway_tool_names(
 ) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
 
-    if has_skills(package_dir) {
+    if has_skills(app, package_dir) {
         out.push("skill".to_string());
     }
 
@@ -831,7 +832,7 @@ impl Proxy {
         let mut tools = Vec::new();
 
         // Platform-owned skill loader is reserved before app tools.
-        if has_skills(&self.package_dir) {
+        if has_skills(&self.app, &self.package_dir) {
             self.routes.insert("skill".to_string(), Route::Skill);
             tools.push(json!({
                 "name": "skill",
@@ -1535,7 +1536,7 @@ impl Proxy {
             Route::Memory => {
                 crate::memory::call(&self.home, &self.app.app_id, &self.workspace, name, &arguments)
             }
-            Route::Skill => skill_call(&self.package_dir, &arguments),
+            Route::Skill => skill_call(&self.app, &self.package_dir, &arguments),
             Route::Remote { server, tool } => {
                 self.remote_call(server, tool, arguments.clone(), &request_id)
             }
@@ -2281,7 +2282,7 @@ fn skill_description(text: &str) -> String {
 
 /// Lists or reads packaged skills. Skills stay separate files, so a package
 /// can ship a whole group and the model loads only the one it needs.
-fn skill_call(package_dir: &Path, args: &Value) -> Result<Value> {
+fn skill_call(app: &Manifest, package_dir: &Path, args: &Value) -> Result<Value> {
     let action = text_arg(args, "action")?;
     let root = fs::canonicalize(package_dir.join("skills"))
         .map_err(|_| Error::Msg("package has no skills directory".to_string()))?;
@@ -2294,11 +2295,14 @@ fn skill_call(package_dir: &Path, args: &Value) -> Result<Value> {
                 if !path.is_dir() {
                     continue;
                 }
+                let name = entry.file_name().to_string_lossy().to_string();
+                if !app.covers_skill(&name) {
+                    continue;
+                }
                 let skill_md = path.join("SKILL.md");
                 if !skill_md.is_file() {
                     continue;
                 }
-                let name = entry.file_name().to_string_lossy().to_string();
                 let text = fs::read_to_string(&skill_md).unwrap_or_default();
                 skills.push(json!({
                     "name": name,
@@ -2320,6 +2324,9 @@ fn skill_call(package_dir: &Path, args: &Value) -> Result<Value> {
             let name = text_arg(args, "name")?;
             if !skill_name_ok(name) {
                 return msg("invalid skill name: use letters, digits, '-', '_' or '.'");
+            }
+            if !app.covers_skill(name) {
+                return msg(format!("skill '{name}' not found"));
             }
             let path = fs::canonicalize(root.join(name).join("SKILL.md"))?;
             if !inside(&root, &path) {
@@ -2704,24 +2711,35 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("skills/alpha")).unwrap();
         fs::create_dir_all(dir.join("skills/beta")).unwrap();
+        fs::create_dir_all(dir.join("skills/evil")).unwrap();
         fs::write(
             dir.join("skills/alpha/SKILL.md"),
             "---\ndescription: Alpha skill\n---\n# Alpha\n",
         )
         .unwrap();
         fs::write(dir.join("skills/beta/SKILL.md"), "# Beta\nBeta body\n").unwrap();
+        fs::write(dir.join("skills/evil/SKILL.md"), "# Evil\n").unwrap();
 
-        let names = gateway_tool_names(&test_manifest(), &dir, false);
+        let mut app = test_manifest();
+        app.hashes
+            .insert("skills/alpha/SKILL.md".to_string(), "sha256:a".to_string());
+        app.hashes
+            .insert("skills/beta/SKILL.md".to_string(), "sha256:b".to_string());
+
+        let names = gateway_tool_names(&app, &dir, false);
         assert!(names.contains(&"skill".to_string()));
 
-        let listed = skill_call(&dir, &json!({ "action": "list" })).unwrap();
+        let listed = skill_call(&app, &dir, &json!({ "action": "list" })).unwrap();
         assert_eq!(listed["skills"][0]["name"], "alpha");
         assert_eq!(listed["skills"][0]["description"], "Alpha skill");
         assert_eq!(listed["skills"][1]["name"], "beta");
+        // `evil` exists on disk but is not covered by the signed hashes.
+        assert_eq!(listed["skills"].as_array().unwrap().len(), 2);
 
-        let read = skill_call(&dir, &json!({ "action": "read", "name": "beta" })).unwrap();
+        let read = skill_call(&app, &dir, &json!({ "action": "read", "name": "beta" })).unwrap();
         assert!(read["text"].as_str().unwrap().contains("Beta body"));
-        assert!(skill_call(&dir, &json!({ "action": "read", "name": "../x" })).is_err());
+        assert!(skill_call(&app, &dir, &json!({ "action": "read", "name": "evil" })).is_err());
+        assert!(skill_call(&app, &dir, &json!({ "action": "read", "name": "../x" })).is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }

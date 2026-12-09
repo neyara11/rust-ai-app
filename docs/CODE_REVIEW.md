@@ -285,7 +285,7 @@
 | 1. Потеря чатов/артефактов при install/rollback | Исправлено: `park_runtime`/`restore_runtime` переносят `engine/` и `sessions/` через замену пакета |
 | 2. Апгрейд сбрасывал install-mode | Исправлено: NSIS пишет файл только при первом install |
 | 3. Глобальные DPAPI-секреты | Исправлено: `llm_api_key` и `mcp.*` запрещены для `tools[].secrets` (проверка в verify и в proxy) |
-| 4. Файлы вне `hashes` | Частично: обязательное покрытие промпта, всех `SKILL.md` и всех `tools[].bin`; прочие файлы по-прежнему разрешены |
+| 4. Файлы вне `hashes` | Скилы закрыты: рантайм читает только `skills/<name>/SKILL.md` из `manifest.hashes` (`engine::skill_texts`, `proxy`); прочие файлы вне `hashes` по-прежнему разрешены |
 | 5. Re-seal при несовпадении seal | Исправлено: fallback только когда seal отсутствует |
 | 6. Path install-mode из env и fail-open | Исправлено: путь из HKLM (через `allowlist::program_data`), битый файл → corporate |
 | 7. dev-anchor через `ECO_PLATFORM_DEV=1` | Не менялось: документированный dev-режим; на машине с machine-anchor он не действует |
