@@ -1419,6 +1419,54 @@ function normalizeMermaid(source) {
     .join("\n");
 }
 
+function escapeXmlText(text) {
+  return String(text).replace(/[&<>]/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" }[ch]));
+}
+
+// Mermaid 11.17.2's sankey lexer rejects non-ASCII labels: it joins the
+// `sankey-beta` header with the first Cyrillic row and fails to parse. Render
+// each unique label as an ASCII token, then put the original text back in the
+// SVG. Repeated labels map to one token so sankey nodes stay merged.
+function prepareSankeySource(source) {
+  if (!/^\s*sankey-beta\b/i.test(source)) return { source, restore: (svg) => svg };
+  const tokens = new Map();
+  const labels = new Map();
+  const tokenFor = (text) => {
+    let token = tokens.get(text);
+    if (!token) {
+      token = `ECOSK${tokens.size}`;
+      tokens.set(text, token);
+      labels.set(token, text);
+    }
+    return token;
+  };
+  let changed = false;
+  const lines = source.split(/\r?\n/).map((line, index) => {
+    if (index === 0 && /^\s*sankey-beta\b/i.test(line)) return line;
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("%%")) return line;
+    const fields = line.split(",");
+    if (fields.length < 3) return line;
+    const label = (value) => {
+      let raw = value.trim();
+      if (raw.length >= 2 && raw.startsWith('"') && raw.endsWith('"')) raw = raw.slice(1, -1);
+      if (!/[^\x00-\x7F]/.test(raw)) return value;
+      changed = true;
+      return tokenFor(raw);
+    };
+    return [label(fields[0]), label(fields[1]), fields.slice(2).join(",")].join(",");
+  });
+  if (!changed) return { source, restore: (svg) => svg };
+  return {
+    source: lines.join("\n"),
+    restore: (svg) => {
+      let out = svg;
+      for (const [token, text] of labels) out = out.split(token).join(escapeXmlText(text));
+      return out;
+    },
+  };
+}
+
 function diagramError(block, message) {
   const canvas = block.querySelector(".diagram-canvas");
   if (!canvas) return;
@@ -1429,14 +1477,92 @@ function diagramError(block, message) {
   canvas.appendChild(err);
 }
 
+// Mermaid measures label text while rendering. If the webfont swaps in after
+// that, nodes stay sized for the fallback font and Cyrillic labels overflow the
+// diagram. On Windows 10 this race is noticeably more common (cold font cache),
+// so load the UI font before the first diagram render.
+async function waitForDiagramFont() {
+  if (!document.fonts || typeof document.fonts.load !== "function") return;
+  try {
+    await document.fonts.load('16px "Golos Text"', "Проверка схемы");
+    await document.fonts.ready;
+  } catch (_) {}
+}
+
+// Mermaid 11 computes a viewBox that is sometimes tight for edge labels,
+// markers and mindmap/ER nodes. The root SVG clips at that box, so the right
+// or bottom edge disappears in both the chat and the exported SVG/PNG. Add a
+// small margin and grow the viewBox only to plausible content: some diagram
+// types (gantt) keep zero-width helper elements far outside the chart, and
+// trusting the raw root bbox there shrinks the whole diagram to a sliver.
+function expandDiagramViewBox(svg) {
+  if (!svg || typeof svg.getBBox !== "function" || !svg.viewBox) return;
+  const vb = svg.viewBox.baseVal;
+  if (!vb || !(vb.width > 0) || !(vb.height > 0)) return;
+  let box;
+  try {
+    box = svg.getBBox();
+  } catch (_) {
+    return;
+  }
+  const pad = Math.max(8, Math.min(vb.width, vb.height) * 0.02);
+  let left = vb.x - pad;
+  let top = vb.y - pad;
+  let right = vb.x + vb.width + pad;
+  let bottom = vb.y + vb.height + pad;
+  // A real overflow is close to the viewBox; a 2x jump is a stray helper
+  // element (e.g. gantt's `today` line placed far outside the chart).
+  const trusted =
+    box &&
+    box.width > 0 &&
+    box.height > 0 &&
+    box.x >= vb.x - vb.width &&
+    box.y >= vb.y - vb.height &&
+    box.x + box.width <= vb.x + vb.width * 2 &&
+    box.y + box.height <= vb.y + vb.height * 2;
+  if (trusted) {
+    left = Math.min(left, box.x - pad);
+    top = Math.min(top, box.y - pad);
+    right = Math.max(right, box.x + box.width + pad);
+    bottom = Math.max(bottom, box.y + box.height + pad);
+  }
+  svg.setAttribute("viewBox", `${left} ${top} ${right - left} ${bottom - top}`);
+}
+
 function setDiagramSvg(block, svg) {
   const canvas = block.querySelector(".diagram-canvas");
   if (!canvas) return;
   canvas.innerHTML = svg;
+  const node = canvas.querySelector("svg");
+  if (node) {
+    // Keep Mermaid's inline max-width cap (it stops small diagrams from being
+    // stretched) but always allow the diagram to shrink into the canvas.
+    node.style.width = "100%";
+    node.style.height = "auto";
+    node.removeAttribute("height");
+    expandDiagramViewBox(node);
+  }
   block.removeAttribute("data-pending");
 }
 
-function renderMermaidBlock(block, source) {
+// A copy of the diagram with an explicit size from its own viewBox. Exporting
+// the live node used the on-screen (possibly clipped) client box; the viewBox
+// is the only reliable full extent.
+function diagramExportNode(svg) {
+  const clone = svg.cloneNode(true);
+  const vb = svg.viewBox && svg.viewBox.baseVal;
+  const width = Math.max(1, Math.round(vb && vb.width ? vb.width : svg.clientWidth || 800));
+  const height = Math.max(1, Math.round(vb && vb.height ? vb.height : svg.clientHeight || 600));
+  clone.setAttribute("width", String(width));
+  clone.setAttribute("height", String(height));
+  clone.style.width = `${width}px`;
+  clone.style.height = `${height}px`;
+  clone.style.maxWidth = "none";
+  clone.style.overflow = "visible";
+  return { clone, width, height };
+}
+
+async function renderMermaidBlock(block, source) {
   const mermaid = ensureMermaid();
   if (!mermaid) {
     diagramError(block, "Mermaid не загружен: проверьте vendor/mermaid.min.js");
@@ -1448,16 +1574,18 @@ function renderMermaidBlock(block, source) {
     return;
   }
   const normalized = normalizeMermaid(source);
+  const prepared = prepareSankeySource(normalized);
   const key = `${currentTheme()}\u0001${normalized}`;
   if (mermaidCache.has(key)) {
     setDiagramSvg(block, mermaidCache.get(key));
     return;
   }
+  await waitForDiagramFont();
   const id = `diagram-${hashText(normalized)}-${++mermaidSeq}`;
   Promise.resolve()
-    .then(() => mermaid.render(id, normalized))
+    .then(() => mermaid.render(id, prepared.source))
     .then((result) => {
-      const svg = result && result.svg ? result.svg : "";
+      const svg = result && result.svg ? prepared.restore(result.svg) : "";
       if (!svg) throw new Error("пустой SVG");
       mermaidCache.set(key, svg);
       if (mermaidCache.size > 80) mermaidCache.delete(mermaidCache.keys().next().value);
@@ -1552,7 +1680,7 @@ function enhanceDiagrams(root) {
       block.removeAttribute("data-pending");
       continue;
     }
-    if (block.dataset.diagram === "mermaid") renderMermaidBlock(block, source);
+    if (block.dataset.diagram === "mermaid") void renderMermaidBlock(block, source);
     else if (block.dataset.diagram === "chart") renderChartBlock(block, source);
   }
 }
@@ -1579,7 +1707,7 @@ async function exportDiagram(block, kind) {
   if (kind === "svg") {
     const svg = canvas.querySelector("svg");
     if (!svg) return toast("SVG ещё не готов", true);
-    const text = new XMLSerializer().serializeToString(svg);
+    const text = new XMLSerializer().serializeToString(diagramExportNode(svg).clone);
     await saveDiagramFile(block, "svg", text);
     return;
   }
@@ -1591,7 +1719,8 @@ async function exportDiagram(block, kind) {
       return;
     }
     if (!svg) return toast("Схема ещё не готова", true);
-    const text = new XMLSerializer().serializeToString(svg);
+    const exported = diagramExportNode(svg);
+    const text = new XMLSerializer().serializeToString(exported.clone);
     const image = new Image();
     const url = URL.createObjectURL(new Blob([text], { type: "image/svg+xml" }));
     try {
@@ -1601,8 +1730,8 @@ async function exportDiagram(block, kind) {
         image.src = url;
       });
       const scale = 2;
-      const width = Math.max(1, image.naturalWidth || svg.clientWidth || 800);
-      const height = Math.max(1, image.naturalHeight || svg.clientHeight || 600);
+      const width = exported.width;
+      const height = exported.height;
       const out = document.createElement("canvas");
       out.width = width * scale;
       out.height = height * scale;
@@ -2837,10 +2966,14 @@ function saveArchivedChatIds(appId, ids) {
 }
 
 function setChatArchived(appId, sessionId, archived) {
+  // Pinned chats are never hidden by the archive: keep them out of the
+  // archived set so a pin cannot disappear from the pinned group.
+  if (archived && pinnedChatIds().includes(sessionId)) return false;
   const ids = archivedChatIds(appId);
   if (archived) ids.add(sessionId);
   else ids.delete(sessionId);
   saveArchivedChatIds(appId, ids);
+  return true;
 }
 
 function forgetChatLocalState(appId, sessionId) {
@@ -2928,12 +3061,13 @@ function renderChatList() {
   box.innerHTML = "";
   const query = (ctx.chatQuery || "").trim().toLowerCase();
   const archived = archivedChatIds(ctx.appId);
+  const pinned = new Set(pinnedChatIds());
+  // A pinned chat stays visible even if an older build archived it.
   const chats = (ctx.chats || []).filter(
     (chat) =>
-      !archived.has(chat.id) &&
+      (pinned.has(chat.id) || !archived.has(chat.id)) &&
       (!query || String(chat.title || "").toLowerCase().includes(query)),
   );
-  const pinned = new Set(pinnedChatIds());
   const pinnedChats = chats.filter((chat) => pinned.has(chat.id));
   const otherChats = chats.filter((chat) => !pinned.has(chat.id));
   const addGroup = (label, list) => {
@@ -3252,10 +3386,11 @@ function historyUpdatedLabel(updated) {
 function historyVisibleChats() {
   const query = (ctx.historyQuery || "").trim().toLowerCase();
   const archived = archivedChatIds(ctx.appId);
+  const pinned = new Set(pinnedChatIds());
   const showArchived = !$("history-show-archived") || $("history-show-archived").checked;
   return (ctx.chats || []).filter(
     (chat) =>
-      (showArchived || !archived.has(chat.id)) &&
+      (showArchived || !archived.has(chat.id) || pinned.has(chat.id)) &&
       (!query || String(chat.title || "").toLowerCase().includes(query)),
   );
 }
@@ -3379,14 +3514,28 @@ function historySetPinned(pinned) {
 function historySetArchived(archived) {
   const selected = historySelectedIds();
   if (!selected.length) return;
+  let changed = 0;
+  let skipped = 0;
   for (const id of selected) {
-    setChatArchived(ctx.appId, id, archived);
+    if (!setChatArchived(ctx.appId, id, archived)) {
+      skipped += 1;
+      continue;
+    }
     if (archived) forgetChatUnread(ctx.appId, id);
+    changed += 1;
   }
   updateUnreadBadges();
   renderChatList();
   renderHistoryManager();
-  toast(archived ? "Чаты отправлены в архив" : "Чаты возвращены из архива");
+  if (!changed) {
+    if (archived && skipped) toast("Закреплённые чаты не отправляются в архив", true);
+    return;
+  }
+  if (archived && skipped) {
+    toast(`В архив: ${changed}. Закреплённые (${skipped}) пропущены`);
+  } else {
+    toast(archived ? "Чаты отправлены в архив" : "Чаты возвращены из архива");
+  }
 }
 
 async function historyDeleteSelected(ids, skipConfirm) {

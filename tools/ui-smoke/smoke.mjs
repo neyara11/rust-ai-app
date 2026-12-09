@@ -373,6 +373,116 @@ try {
     `wide mermaid diagram overflows its canvas: ${JSON.stringify(wideFit)}`,
   );
 
+  // Narrow panes: the SVG must shrink and its viewBox must cover all geometry,
+  // otherwise the right edge is clipped on older WebView2 builds.
+  const narrowFit = await page.evaluate(async () => {
+    const host = document.createElement("div");
+    host.style.width = "320px";
+    host.innerHTML = renderMarkdown(
+      "```mermaid\nflowchart LR\n  A[ЗАЯВКА] --> B{ПРИОРИТЕТ}\n  B -->|ВЫСОКИЙ| C[РУКОВОДИТЕЛЬ]\n  B -->|ОБЫЧНЫЙ| D[ОПЕРАТОР L1]\n  D --> E{РЕШЕНО?}\n  E -->|НЕТ| C\n  E -->|ДА| F[ЗАКРЫТИЕ]\n  C --> G[ЗАКРЫТИЕ]\n```",
+    );
+    document.body.appendChild(host);
+    enhanceDiagrams(host);
+    await new Promise((resolve, reject) => {
+      const started = Date.now();
+      const timer = setInterval(() => {
+        if (host.querySelector(".diagram-canvas svg")) {
+          clearInterval(timer);
+          resolve();
+        } else if (host.querySelector(".diagram-error")) {
+          clearInterval(timer);
+          reject(new Error(host.querySelector(".diagram-error").textContent));
+        } else if (Date.now() - started > 15000) {
+          clearInterval(timer);
+          reject(new Error("mermaid timeout"));
+        }
+      }, 100);
+    });
+    const canvas = host.querySelector(".diagram-canvas");
+    const svg = canvas.querySelector("svg");
+    const box = svg.getBBox();
+    const vb = svg.viewBox.baseVal;
+    const result = {
+      svgWidth: Math.round(svg.getBoundingClientRect().width),
+      canvasWidth: Math.round(canvas.getBoundingClientRect().width),
+      scrollWidth: canvas.scrollWidth,
+      clientWidth: canvas.clientWidth,
+      outside:
+        box.x < vb.x - 0.5 ||
+        box.y < vb.y - 0.5 ||
+        box.x + box.width > vb.x + vb.width + 0.5 ||
+        box.y + box.height > vb.y + vb.height + 0.5,
+    };
+    host.remove();
+    return result;
+  });
+  assert(
+    narrowFit.svgWidth <= narrowFit.canvasWidth + 1 &&
+      narrowFit.scrollWidth <= narrowFit.clientWidth + 1,
+    `narrow mermaid diagram overflows its canvas: ${JSON.stringify(narrowFit)}`,
+  );
+  assert(!narrowFit.outside, `mermaid geometry is outside its viewBox: ${JSON.stringify(narrowFit)}`);
+
+  // Gantt keeps a zero-width `today` helper far outside the chart; trusting
+  // the raw root bbox used to collapse the whole diagram into a sliver.
+  const ganttFit = await page.evaluate(async () => {
+    const host = document.createElement("div");
+    host.style.width = "900px";
+    host.innerHTML = renderMarkdown(
+      "```mermaid\ngantt\n  title План\n  dateFormat YYYY-MM-DD\n  section Этап\n  Задача :a1, 2024-01-01, 30d\n  Вторая :a2, after a1, 45d\n```",
+    );
+    document.body.appendChild(host);
+    enhanceDiagrams(host);
+    await new Promise((resolve, reject) => {
+      const started = Date.now();
+      const timer = setInterval(() => {
+        if (host.querySelector(".diagram-canvas svg")) { clearInterval(timer); resolve(); }
+        else if (host.querySelector(".diagram-error")) { clearInterval(timer); reject(new Error(host.querySelector(".diagram-error").textContent)); }
+        else if (Date.now() - started > 15000) { clearInterval(timer); reject(new Error("mermaid timeout")); }
+      }, 100);
+    });
+    const svg = host.querySelector(".diagram-canvas svg");
+    const rect = svg.getBoundingClientRect();
+    const result = {
+      width: Math.round(rect.width),
+      height: Math.round(rect.height),
+      vbWidth: Math.round(svg.viewBox.baseVal.width),
+      vbHeight: Math.round(svg.viewBox.baseVal.height),
+    };
+    host.remove();
+    return result;
+  });
+  assert(
+    ganttFit.height >= 40 && ganttFit.width >= 200 && ganttFit.vbWidth < 5000,
+    `gantt diagram collapsed: ${JSON.stringify(ganttFit)}`,
+  );
+
+  // Mermaid 11.17.2 rejects Cyrillic sankey labels; the source is transparently
+  // tokenized and restored in the SVG.
+  const sankeyFit = await page.evaluate(async () => {
+    const host = document.createElement("div");
+    host.style.width = "900px";
+    host.innerHTML = renderMarkdown(
+      "```mermaid\nsankey-beta\n\nЗаявки,В работу,603\nВ работу,Готово,550\nВ работу,Отклонено,53\n```",
+    );
+    document.body.appendChild(host);
+    enhanceDiagrams(host);
+    await new Promise((resolve, reject) => {
+      const started = Date.now();
+      const timer = setInterval(() => {
+        if (host.querySelector(".diagram-canvas svg")) { clearInterval(timer); resolve(); }
+        else if (host.querySelector(".diagram-error")) { clearInterval(timer); reject(new Error(host.querySelector(".diagram-error").textContent)); }
+        else if (Date.now() - started > 15000) { clearInterval(timer); reject(new Error("mermaid timeout")); }
+      }, 100);
+    });
+    const svg = host.querySelector(".diagram-canvas svg");
+    const text = svg.textContent;
+    const result = { hasLabels: text.includes("Заявки") && text.includes("В работу") };
+    host.remove();
+    return result;
+  });
+  assert(sankeyFit.hasLabels, "sankey Cyrillic labels were not restored");
+
   const stats = await page.locator("#chat-log").textContent();
   assert(stats.includes("58.4") || stats.includes("tok/s"), "chat statistics were not rendered");
 
