@@ -451,7 +451,7 @@
         <div>
           <div class="eyebrow">РАЗРАБОТКА МИНИ-ПРИЛОЖЕНИЙ</div>
           <h1>Мастер пакета</h1>
-          <p class="panel-desc">Каркас, редактирование prompt/skills/manifest, проверка, сборка zip и dev-подпись через офлайн-утилиту eco-pack.</p>
+          <p class="panel-desc">Порядок: переупаковщик → папка пакета → «Собрать zip» → «Подписать» → «Установить». Редактирование файлов и проверка — по желанию.</p>
         </div>
         <div class="row-actions">
           <span id="pack-status" class="badge mono">eco-pack: проверка…</span>
@@ -459,75 +459,103 @@
       </div>
 
       <div class="dev-grid">
-        <div class="panel">
-          <div class="panel-icon-head">
-            <div class="panel-badge-icon">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-                <path d="M12 3l9 5-9 5-9-5 9-5z" />
-                <path d="M3 13l9 5 9-5" />
-              </svg>
+        <div class="dev-steps">
+          <div class="panel">
+            <div class="panel-icon-head">
+              <div class="panel-badge-icon">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M21 8l-9-5-9 5 9 5 9-5z" />
+                  <path d="M3 13l9 5 9-5" />
+                  <path d="M3 18l9 5 9-5" />
+                </svg>
+              </div>
+              <div>
+                <h2>1. Переупаковщик агентов</h2>
+                <p class="panel-desc">Соберите пакет из исходников стороннего агента: AGENTS.md, скилы, скрипты, MCP. Кнопка откроет установленный переупаковщик или поставит встроенный из поставки.</p>
+              </div>
             </div>
-            <div>
-              <h2>1. Пакет</h2>
-              <p class="panel-desc">Достаточно <code class="mono">AGENTS.md</code> и навыка: «Создать манифест из исходников» соберёт <code class="mono">manifest.json</code> сам. «Создать каркас» — пустой шаблон.</p>
+            <div class="row-actions">
+              <button class="small" id="pack-install-repacker" type="button" title="Встроенный пакет dev-apps/agent-repacker из поставки платформы">Открыть «Переупаковщик агентов»</button>
             </div>
-          </div>
-
-          <div class="grid">
-            <label>Папка пакета<input id="pack-dir" placeholder="D:\apps\my-app" /></label>
-            <div class="row-actions form-actions">
-              <button class="ghost small" id="pack-pick" type="button">Выбрать…</button>
-              <button class="ghost small" id="pack-load" type="button">Загрузить</button>
-            </div>
-            <label>app_id<input id="pack-app-id" placeholder="my-app" /></label>
-            <label>Название<input id="pack-name" placeholder="My App" /></label>
-            <label>Шаблон<select id="pack-template">
-              <option value="minimal">minimal — только prompt и skill</option>
-              <option value="files">files — доступ к рабочей папке</option>
-            </select></label>
-            <div class="row-actions form-actions">
-              <button class="ghost small" id="pack-apply-template" type="button">Применить шаблон к манифесту</button>
+            <div class="policy-note">
+              <div class="sec-row"><span>Результат</span><strong class="mono">папка пакета с manifest.json</strong></div>
+              <div class="sec-row"><span>Дальше</span><strong class="mono">шаг 2 → собрать zip → подписать</strong></div>
             </div>
           </div>
 
-          <div class="row-actions">
-            <button class="small" id="pack-import" type="button">Создать манифест из исходников</button>
-            <button class="ghost small" id="pack-init" type="button">Создать каркас</button>
-            <button class="ghost small" id="pack-validate" type="button">Проверить</button>
-            <button class="ghost small" id="pack-build" type="button">Собрать zip</button>
-            <button class="ghost small" id="pack-install" type="button">Установить</button>
-          </div>
+          <div class="panel">
+            <div class="panel-icon-head">
+              <div class="panel-badge-icon">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M12 3l9 5-9 5-9-5 9-5z" />
+                  <path d="M3 13l9 5 9-5" />
+                </svg>
+              </div>
+              <div>
+                <h2>2. Пакет</h2>
+                <p class="panel-desc">Укажите папку, которую подготовил переупаковщик, соберите zip и подпишите dev-ключом. Проверка необязательна: сборка сама пересчитывает hashes.</p>
+              </div>
+            </div>
 
-          <div class="divider"></div>
+            <div class="grid">
+              <label>Папка пакета<input id="pack-dir" placeholder="D:\apps\my-app" /></label>
+              <div class="row-actions form-actions">
+                <button class="ghost small" id="pack-pick" type="button">Выбрать…</button>
+                <button class="ghost small" id="pack-load" type="button">Загрузить</button>
+              </div>
+              <label>Dev-ключ<input id="pack-key" placeholder="D:\keys\me\dev.key" /></label>
+              <div class="row-actions form-actions">
+                <button class="ghost small" id="pack-keygen" type="button">Создать ключ…</button>
+              </div>
+            </div>
 
-          <div class="sidebar-label">MCP-подключения</div>
-          <div class="policy-note">
-            <div class="sec-row"><span>Endpoint и токен</span><strong class="mono">Настройки приложения → MCP для приложения</strong></div>
-            <div class="sec-row"><span>В манифесте</span><strong class="mono">только id подключения</strong></div>
-          </div>
-          <div id="pack-mcp" class="pack-files"></div>
-          <div class="row-actions">
-            <input id="pack-mcp-id" class="pack-new-file" placeholder="context7" />
-            <label class="check-row"><input id="pack-mcp-write" type="checkbox" /><span>разрешить запись</span></label>
-            <button class="ghost small" id="pack-mcp-add" type="button">Добавить MCP</button>
-          </div>
-
-          <div class="divider"></div>
-
-          <div class="grid">
-            <label>Dev-ключ<input id="pack-key" placeholder="D:\keys\me\dev.key" /></label>
-            <div class="row-actions form-actions">
-              <button class="ghost small" id="pack-keygen" type="button">Создать ключ…</button>
+            <div class="row-actions">
+              <button class="small" id="pack-build" type="button">Собрать zip</button>
               <button class="small" id="pack-sign" type="button">Подписать</button>
+              <button class="ghost small" id="pack-install" type="button">Установить</button>
             </div>
-          </div>
 
-          <div class="policy-note">
-            <div class="sec-row"><span>Порядок для ИБ</span><strong class="mono">build → sign (prod) → allowlist</strong></div>
-            <div class="sec-row"><span>Dev-ключ</span><strong class="mono">только для локального теста</strong></div>
-          </div>
+            <div class="policy-note">
+              <div class="sec-row"><span>Порядок для ИБ</span><strong class="mono">build → sign (prod) → allowlist</strong></div>
+              <div class="sec-row"><span>Dev-ключ</span><strong class="mono">только для локального теста</strong></div>
+            </div>
 
-          <pre id="pack-log" class="pack-log" hidden></pre>
+            <details class="pack-advanced" id="pack-advanced">
+              <summary>Дополнительно: манифест, шаблон, MCP, проверка</summary>
+
+              <div class="grid">
+                <label>app_id<input id="pack-app-id" placeholder="my-app" /></label>
+                <label>Название<input id="pack-name" placeholder="My App" /></label>
+                <label>Шаблон<select id="pack-template">
+                  <option value="minimal">minimal — только prompt и skill</option>
+                  <option value="files">files — доступ к рабочей папке</option>
+                </select></label>
+                <div class="row-actions form-actions">
+                  <button class="ghost small" id="pack-apply-template" type="button">Применить шаблон к манифесту</button>
+                </div>
+              </div>
+
+              <div class="row-actions">
+                <button class="small" id="pack-import" type="button">Создать манифест из исходников</button>
+                <button class="ghost small" id="pack-init" type="button">Создать каркас</button>
+                <button class="ghost small" id="pack-validate" type="button">Проверить</button>
+              </div>
+
+              <div class="sidebar-label">MCP-подключения</div>
+              <div class="policy-note">
+                <div class="sec-row"><span>Endpoint и токен</span><strong class="mono">Настройки приложения → MCP для приложения</strong></div>
+                <div class="sec-row"><span>В манифесте</span><strong class="mono">только id подключения</strong></div>
+              </div>
+              <div id="pack-mcp" class="pack-files"></div>
+              <div class="row-actions">
+                <input id="pack-mcp-id" class="pack-new-file" placeholder="context7" />
+                <label class="check-row"><input id="pack-mcp-write" type="checkbox" /><span>разрешить запись</span></label>
+                <button class="ghost small" id="pack-mcp-add" type="button">Добавить MCP</button>
+              </div>
+            </details>
+
+            <pre id="pack-log" class="pack-log" hidden></pre>
+          </div>
         </div>
 
         <div class="panel">
@@ -539,8 +567,8 @@
               </svg>
             </div>
             <div>
-              <h2>2. Файлы пакета</h2>
-              <p class="panel-desc">Редактируются manifest.json, prompt/** и skills/**. Остальные файлы — через папку пакета.</p>
+              <h2>Файлы пакета</h2>
+              <p class="panel-desc">Правка — по желанию, если переупаковщик что-то не создал. Редактируются manifest.json, prompt/** и skills/**. Остальные файлы — через папку пакета.</p>
             </div>
           </div>
 

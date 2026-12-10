@@ -709,7 +709,10 @@ function renderApps() {
 }
 
 async function installApp() {
-  const path = $("install-path").value.trim();
+  await installAppPath($("install-path").value.trim());
+}
+
+async function installAppPath(path) {
   if (!path) return toast("Укажите путь к пакету", true);
   await guard(async () => {
     const app = await invoke("install_app", { path });
@@ -718,6 +721,13 @@ async function installApp() {
     await refreshApps();
     await openApp(app.app_id);
   });
+}
+
+async function openOrInstallRepacker() {
+  if ((ctx.apps || []).some((app) => app.app_id === "agent-repacker")) {
+    return openApp("agent-repacker");
+  }
+  await installAppPath("dev-apps/agent-repacker");
 }
 
 async function pickPackage(kind) {
@@ -6090,6 +6100,7 @@ function bind() {
   $("pack-sign").addEventListener("click", () => runPackAction("sign"));
   $("pack-keygen").addEventListener("click", keygenPack);
   $("pack-install").addEventListener("click", installPack);
+  $("pack-install-repacker").addEventListener("click", openOrInstallRepacker);
   $("pack-mcp-add").addEventListener("click", addPackMcp);
   $("pack-mcp").addEventListener("change", (event) => {
     const checkbox = event.target.closest("[data-mcp-write]");

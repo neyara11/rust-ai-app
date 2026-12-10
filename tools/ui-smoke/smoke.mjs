@@ -1137,6 +1137,8 @@ try {
   );
   const mcpText = await page.locator("#pack-mcp").textContent();
   assert(mcpText.includes("сервер настроен"), `unexpected MCP status: ${mcpText}`);
+  await page.click("#pack-advanced > summary");
+  await page.waitForSelector("#pack-advanced[open]");
   await page.locator('[data-mcp-write="context7"]').click();
   await page.waitForFunction(
     () => document.querySelector("#pack-log")?.textContent.includes("запись разрешена"),
