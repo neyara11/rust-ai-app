@@ -23,6 +23,10 @@ pub const SERVER_NAME: &str = "platform";
 /// 256 KiB is roughly 64k tokens, a sensible single-tool share of a 256k-token
 /// context window. Larger files are reported as `truncated`.
 const MAX_READ_BYTES: usize = 256 * 1024;
+/// Default page for text-like reads. Kept below the agent engine's inline
+/// tool-output cut (~50k chars) so a page arrives whole; callers page with
+/// `offset`/`limit` (bytes) and may ask for up to `MAX_READ_BYTES`.
+const READ_PAGE_DEFAULT: usize = 40 * 1024;
 /// File and artifact results are already bounded by `MAX_READ_BYTES`; this
 /// margin covers the JSON envelope (pretty printing, escaping) so the gateway
 /// wrapper does not cut them a second time.
@@ -118,8 +122,9 @@ fn truncate_utf8(mut value: String, cap: usize) -> (String, bool) {
 }
 
 /// Extracts plain text from `.docx`: paragraphs become newlines, `<w:tab/>`
-/// becomes a tab. Other Office formats are left to package tools.
-fn docx_text(path: &Path) -> Result<(String, bool)> {
+/// becomes a tab. Other Office formats are left to package tools. The whole
+/// text is returned; paging happens on the extracted text bytes.
+fn docx_text(path: &Path) -> Result<String> {
     let file = fs::File::open(path)?;
     let mut archive = zip::ZipArchive::new(file)?;
     let entry = archive
@@ -141,7 +146,6 @@ fn docx_text(path: &Path) -> Result<(String, bool)> {
     let mut reader = quick_xml::Reader::from_str(&xml);
     let mut out = String::new();
     let mut text_depth = 0usize;
-    let mut truncated = false;
     loop {
         match reader.read_event() {
             Ok(Event::Start(event)) => {
@@ -170,13 +174,8 @@ fn docx_text(path: &Path) -> Result<(String, bool)> {
             Err(e) => return msg(format!(".docx text is not valid XML: {e}")),
             _ => {}
         }
-        if out.len() > MAX_READ_BYTES {
-            truncated = true;
-            break;
-        }
     }
-    let (text, cut) = truncate_utf8(out, MAX_READ_BYTES);
-    Ok((text, truncated || cut))
+    Ok(out)
 }
 
 fn zip_text(
@@ -552,6 +551,51 @@ fn utf8_prefix(bytes: &[u8], cap: usize) -> Result<String> {
         }
         Err(_) => msg("file is not UTF-8 text"),
     }
+}
+
+/// Byte paging for text-like content: `offset` and `limit` are bytes, and a
+/// page never starts or ends inside a multi-byte character.
+fn page_offset_limit(args: &Value) -> (u64, usize) {
+    let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0);
+    let limit = args
+        .get("limit")
+        .and_then(Value::as_u64)
+        .unwrap_or(READ_PAGE_DEFAULT as u64)
+        .clamp(1, MAX_READ_BYTES as u64) as usize;
+    (offset, limit)
+}
+
+/// Cuts one page out of `window`, which must hold bytes starting at `offset`.
+/// Returns the page text and the absolute offset to continue from. If `offset`
+/// lands inside a character, the partial character is skipped.
+fn utf8_page(window: &[u8], offset: u64, size: u64, limit: usize) -> Result<(String, u64)> {
+    if offset > size {
+        return msg(format!("offset {offset} is beyond the content size {size}"));
+    }
+    let mut skip = 0usize;
+    while skip < window.len() && skip < 4 && window[skip] & 0xC0 == 0x80 {
+        skip += 1;
+    }
+    let text = utf8_prefix(&window[skip..], limit)?;
+    let next = offset
+        .saturating_add(skip as u64)
+        .saturating_add(text.len() as u64);
+    Ok((text, next))
+}
+
+/// Reads `limit + 4` bytes starting at `offset` (the extra bytes cover a
+/// character split across the page boundary) together with the file size.
+fn read_text_window(path: &Path, offset: u64, limit: usize) -> Result<(Vec<u8>, u64)> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = fs::File::open(path)?;
+    let size = file.metadata()?.len();
+    if offset > size {
+        return msg(format!("offset {offset} is beyond the file size {size}"));
+    }
+    file.seek(SeekFrom::Start(offset))?;
+    let mut window = Vec::new();
+    file.take(limit as u64 + 4).read_to_end(&mut window)?;
+    Ok((window, size))
 }
 
 fn secret_name_ok(value: &str) -> bool {
@@ -2001,14 +2045,14 @@ fn file_specs() -> Vec<Value> {
         }),
         json!({
             "name": "read_file",
-            "description": "Read a text file, a .docx, or one page of a .xlsx from the workspace. For .xlsx pass sheet/offset/limit and continue while eof is false.",
+            "description": "Read one page of a text file, a .docx, or an .xlsx from the workspace. For text/.docx use offset/limit in bytes and continue from next_offset while eof is false. For .xlsx pass sheet/offset/limit (rows) and continue the same way.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "path": { "type": "string" },
                     "sheet": { "type": "string", "description": ".xlsx sheet name; the first sheet by default" },
-                    "offset": { "type": "integer", "minimum": 0, "default": 0, "description": "Zero-based data row offset (the header row is not counted)" },
-                    "limit": { "type": "integer", "minimum": 1, "maximum": 500, "default": 200, "description": "Rows per page for .xlsx" }
+                    "offset": { "type": "integer", "minimum": 0, "default": 0, "description": "Byte offset for text/.docx content, or zero-based data row offset for .xlsx (the header row is not counted)" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 262144, "description": "Page size in bytes for text/.docx (default 40 KiB, max 256 KiB), or rows per page for .xlsx (1..500, default 200)" }
                 },
                 "required": ["path"],
                 "additionalProperties": false
@@ -2391,14 +2435,30 @@ fn file_call(workspace: &Path, name: &str, args: &Value) -> Result<Value> {
                 return msg(format!("not a file: {}", path.display()));
             }
             if is_docx_path(&path) {
-                let total = fs::metadata(&path)?.len();
-                let (text, truncated) = docx_text(&path)?;
+                let file_bytes = fs::metadata(&path)?.len();
+                let content = docx_text(&path)?;
+                let size = content.len() as u64;
+                let (offset, limit) = page_offset_limit(args);
+                if offset > size {
+                    return msg(format!("offset {offset} is beyond the content size {size}"));
+                }
+                let start = offset as usize;
+                let end = start
+                    .saturating_add(limit)
+                    .saturating_add(4)
+                    .min(content.len());
+                let (text, next_offset) =
+                    utf8_page(&content.as_bytes()[start..end], offset, size, limit)?;
                 return Ok(json!({
                     "path": raw,
                     "text": text,
-                    "truncated": truncated,
-                    "bytes": total,
-                    "format": "docx"
+                    "format": "docx",
+                    "offset": offset,
+                    "next_offset": next_offset,
+                    "eof": next_offset >= size,
+                    "truncated": next_offset < size,
+                    "text_bytes": size,
+                    "bytes": file_bytes
                 }));
             }
             if is_xlsx_path(&path) {
@@ -2433,13 +2493,16 @@ fn file_call(workspace: &Path, name: &str, args: &Value) -> Result<Value> {
             {
                 return msg("legacy .xls is not supported; save it as .xlsx or .csv");
             }
-            let (bytes, total) = read_capped_file(&path)?;
-            let truncated = bytes.len() > MAX_READ_BYTES;
-            let text = utf8_prefix(&bytes, MAX_READ_BYTES)?;
+            let (offset, limit) = page_offset_limit(args);
+            let (window, total) = read_text_window(&path, offset, limit)?;
+            let (text, next_offset) = utf8_page(&window, offset, total, limit)?;
             Ok(json!({
                 "path": raw,
                 "text": text,
-                "truncated": truncated,
+                "offset": offset,
+                "next_offset": next_offset,
+                "eof": next_offset >= total,
+                "truncated": next_offset < total,
                 "bytes": total
             }))
         }
@@ -2798,6 +2861,26 @@ mod tests {
         assert_eq!(value["format"], "docx");
         assert_eq!(value["text"], "Привет мир\nВторой абзац\n");
         assert_eq!(value["truncated"], false);
+        assert_eq!(value["eof"], true);
+
+        // .docx text pages like any other text, offsets are bytes of extracted text.
+        let mut paged = String::new();
+        let mut offset = 0u64;
+        loop {
+            let page = file_call(
+                &root,
+                "read_file",
+                &json!({ "path": "offer.docx", "offset": offset, "limit": 5 }),
+            )
+            .unwrap();
+            assert_eq!(page["format"], "docx");
+            paged.push_str(page["text"].as_str().unwrap());
+            if page["eof"].as_bool().unwrap() {
+                break;
+            }
+            offset = page["next_offset"].as_u64().unwrap();
+        }
+        assert_eq!(paged, "Привет мир\nВторой абзац\n");
         let _ = fs::remove_dir_all(root);
     }
 
@@ -2998,29 +3081,68 @@ mod tests {
     }
 
     #[test]
-    fn read_file_inlines_up_to_256_kib_and_cuts_on_a_char_boundary() {
-        let root = temp_workspace("read-cap");
-        // Files below the cap are returned whole.
-        fs::write(root.join("big.txt"), "a".repeat(200 * 1024)).unwrap();
-        let read = file_call(&root, "read_file", &json!({ "path": "big.txt" })).unwrap();
-        assert_eq!(read["truncated"], false);
-        assert_eq!(read["text"].as_str().unwrap().len(), 200 * 1024);
+    fn read_file_pages_text_in_byte_ranges() {
+        let root = temp_workspace("read-pages");
+        // 120 000 bytes of three-byte characters: every page boundary needs care.
+        let body = "€".repeat(40_000);
+        fs::write(root.join("euro.txt"), &body).unwrap();
 
-        // Above the cap the text stops at the cap and reports the real size.
-        fs::write(root.join("huge.txt"), "a".repeat(MAX_READ_BYTES + 5)).unwrap();
-        let read = file_call(&root, "read_file", &json!({ "path": "huge.txt" })).unwrap();
-        assert_eq!(read["truncated"], true);
-        assert_eq!(read["text"].as_str().unwrap().len(), MAX_READ_BYTES);
-        assert_eq!(read["bytes"], (MAX_READ_BYTES + 5) as u64);
-
-        // A cut inside a multi-byte character must not turn into an error.
-        let body = "€".repeat(MAX_READ_BYTES / 3 + 4);
-        fs::write(root.join("utf8.txt"), &body).unwrap();
-        let read = file_call(&root, "read_file", &json!({ "path": "utf8.txt" })).unwrap();
-        assert_eq!(read["truncated"], true);
-        let text = read["text"].as_str().unwrap();
-        assert!(text.len() <= MAX_READ_BYTES);
+        let first = file_call(
+            &root,
+            "read_file",
+            &json!({ "path": "euro.txt", "limit": 4096 }),
+        )
+        .unwrap();
+        assert_eq!(first["offset"], 0);
+        assert_eq!(first["truncated"], true);
+        assert_eq!(first["eof"], false);
+        let mut text = first["text"].as_str().unwrap().to_string();
+        // The cap lands inside a character, so the page stops one byte short.
+        assert_eq!(text.len(), 4095);
         assert!(text.ends_with('€'));
+        let mut next = first["next_offset"].as_u64().unwrap();
+        assert_eq!(next, 4095);
+
+        loop {
+            let page = file_call(
+                &root,
+                "read_file",
+                &json!({ "path": "euro.txt", "offset": next, "limit": 4096 }),
+            )
+            .unwrap();
+            text.push_str(page["text"].as_str().unwrap());
+            if page["eof"].as_bool().unwrap() {
+                break;
+            }
+            next = page["next_offset"].as_u64().unwrap();
+        }
+        assert_eq!(text, body);
+
+        // Files below the default page are returned whole.
+        fs::write(root.join("small.txt"), "hello").unwrap();
+        let small = file_call(&root, "read_file", &json!({ "path": "small.txt" })).unwrap();
+        assert_eq!(small["text"], "hello");
+        assert_eq!(small["eof"], true);
+        assert_eq!(small["truncated"], false);
+
+        // An explicit limit still stops at the platform maximum and reports the real size.
+        fs::write(root.join("huge.txt"), "a".repeat(MAX_READ_BYTES + 5)).unwrap();
+        let huge = file_call(
+            &root,
+            "read_file",
+            &json!({ "path": "huge.txt", "limit": MAX_READ_BYTES }),
+        )
+        .unwrap();
+        assert_eq!(huge["text"].as_str().unwrap().len(), MAX_READ_BYTES);
+        assert_eq!(huge["bytes"], (MAX_READ_BYTES + 5) as u64);
+        assert_eq!(huge["truncated"], true);
+
+        assert!(file_call(
+            &root,
+            "read_file",
+            &json!({ "path": "small.txt", "offset": 100 })
+        )
+        .is_err());
 
         let _ = fs::remove_dir_all(root);
     }
@@ -3029,7 +3151,12 @@ mod tests {
     fn gateway_does_not_cut_file_results_below_the_read_cap() {
         let root = temp_workspace("gateway-read");
         fs::write(root.join("big.txt"), "a".repeat(200 * 1024)).unwrap();
-        let value = file_call(&root, "read_file", &json!({ "path": "big.txt" })).unwrap();
+        let value = file_call(
+            &root,
+            "read_file",
+            &json!({ "path": "big.txt", "limit": MAX_READ_BYTES }),
+        )
+        .unwrap();
         let (wrapped, _bytes, truncated) =
             wrap_result(value, MAX_READ_BYTES + RESULT_ENVELOPE_MARGIN);
         assert!(!truncated);
@@ -3039,7 +3166,12 @@ mod tests {
         assert_eq!(parsed["text"].as_str().unwrap().len(), 200 * 1024);
 
         fs::write(root.join("huge.txt"), "a".repeat(300 * 1024)).unwrap();
-        let value = file_call(&root, "read_file", &json!({ "path": "huge.txt" })).unwrap();
+        let value = file_call(
+            &root,
+            "read_file",
+            &json!({ "path": "huge.txt", "limit": MAX_READ_BYTES }),
+        )
+        .unwrap();
         let (wrapped, _bytes, truncated) =
             wrap_result(value, MAX_READ_BYTES + RESULT_ENVELOPE_MARGIN);
         assert!(!truncated, "the read cap already reports truncation itself");

@@ -1738,10 +1738,12 @@ fn platform_tools_prompt(
         .any(|scope| scope == "workspace");
     if file_scope {
         lines.push(
-            "- `platform_list_files`, `platform_read_file` (текст, `.docx`; `.xlsx` — \
-             постранично: `sheet`, `offset`, `limit`, дочитывай пока `eof` не станет true), \
-             `platform_write_file`, `platform_append_file` — рабочая папка приложения; \
-             пути только относительные, выход за папку запрещён."
+            "- `platform_list_files`, `platform_read_file` (текст, `.docx`, `.xlsx`) — рабочая \
+             папка приложения; пути только относительные, выход за папку запрещён. Чтение \
+             постраничное: `offset`/`limit` (`limit` — байты для текста и `.docx`, строки для \
+             `.xlsx`), ответ содержит `next_offset` и `eof` — дочитывай, пока `eof` не станет \
+             true. Держи страницу текста в пределах ~40 КБ, чтобы вывод инструмента доходил \
+             целиком. `platform_write_file`, `platform_append_file` — запись в рабочую папку."
                 .to_string(),
         );
     }

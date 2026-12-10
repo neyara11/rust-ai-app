@@ -322,7 +322,7 @@ powershell -File tools\build-installer.ps1 -Trust   # сборка + dev-под�
 | Инструмент | Назначение |
 |---|---|
 | `list_files` | список файлов и папок в рабочей папке |
-| `read_file` | чтение UTF-8 файла (≤ 64 КиБ) |
+| `read_file` | постраничное чтение текста/`.docx`/`.xlsx`: `offset`/`limit`, в ответе `next_offset`/`eof`; страница ≤ 256 КиБ (текст по умолчанию 40 КиБ, `.xlsx` — строки) |
 | `write_file` | создание/перезапись (≤ 1 МиБ) |
 | `append_file` | дописать в конец |
 | `docx_export` | exe из пакета: markdown → `.docx` |
