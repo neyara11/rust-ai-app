@@ -70,7 +70,7 @@ fn main() -> ExitCode {
     let result = match args.kind.as_str() {
         "mermaid" => render_mermaid(&source, &args.output),
         "chart" => render_chart(&source, &args.output),
-        "drawio" => write_drawio(&source, &args.output),
+        "drawio" => write_drawio(&source, &args.input),
         _ => unreachable!(),
     };
     match result {
@@ -594,9 +594,54 @@ struct DrawioSpec {
     height: f64,
     #[serde(default = "default_direction")]
     direction: String,
+    #[serde(default)]
     nodes: Vec<DrawioNode>,
     #[serde(default)]
     edges: Vec<DrawioEdge>,
+    #[serde(default)]
+    pages: Vec<DrawioPage>,
+}
+
+/// One draw.io page (tab). `name`, `width`, `height` and `direction` fall back
+/// to the top-level spec values; nodes and edges are validated per page.
+#[derive(Debug, Deserialize)]
+struct DrawioPage {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    width: Option<f64>,
+    #[serde(default)]
+    height: Option<f64>,
+    #[serde(default)]
+    direction: Option<String>,
+    #[serde(default)]
+    nodes: Vec<DrawioNode>,
+    #[serde(default)]
+    edges: Vec<DrawioEdge>,
+}
+
+/// A resolved page: a flat spec is one page, `pages` produce one per entry.
+struct DrawioGraph<'a> {
+    name: String,
+    comment: String,
+    width: f64,
+    height: f64,
+    direction: String,
+    nodes: &'a [DrawioNode],
+    edges: &'a [DrawioEdge],
+}
+
+const MAX_PAGES: usize = 100;
+const MAX_NODES: usize = 1000;
+const MAX_EDGES: usize = 2000;
+
+fn check_graph_size(nodes: usize, edges: usize) -> Result<(), String> {
+    if nodes > MAX_NODES || edges > MAX_EDGES {
+        return Err(format!(
+            "drawio: too many nodes or edges ({nodes} nodes, {edges} edges; limit {MAX_NODES} nodes / {MAX_EDGES} edges per file)"
+        ));
+    }
+    Ok(())
 }
 
 fn default_shape() -> String {
@@ -941,17 +986,17 @@ fn is_group_node(node: &DrawioNode) -> bool {
     )
 }
 
-fn mermaid_preview(spec: &DrawioSpec) -> String {
-    let direction = match spec.direction.as_str() {
-        "TD" | "TB" | "BT" | "RL" | "LR" => spec.direction.as_str(),
+fn mermaid_preview(graph: &DrawioGraph<'_>) -> String {
+    let direction = match graph.direction.as_str() {
+        "TD" | "TB" | "BT" | "RL" | "LR" => graph.direction.as_str(),
         _ => "LR",
     };
     let mut out = String::new();
-    if !spec.title.is_empty() {
-        writeln!(out, "%% {}", spec.title).ok();
+    if !graph.comment.is_empty() {
+        writeln!(out, "%% {}", mermaid_label(&graph.comment)).ok();
     }
     writeln!(out, "flowchart {direction}").ok();
-    if spec.nodes.len() > 160 {
+    if graph.nodes.len() > 160 {
         writeln!(out, "  %% preview omitted: too many nodes").ok();
         return out;
     }
@@ -959,13 +1004,13 @@ fn mermaid_preview(spec: &DrawioSpec) -> String {
     let mut used_ids = HashSet::new();
     let mut ids: HashMap<String, String> = HashMap::new();
     let mut by_id: HashMap<String, &DrawioNode> = HashMap::new();
-    for node in &spec.nodes {
+    for node in graph.nodes {
         ids.insert(node.id.clone(), mermaid_id(&node.id, &mut used_ids));
         by_id.insert(node.id.clone(), node);
     }
 
     let mut children: HashMap<String, Vec<String>> = HashMap::new();
-    for node in &spec.nodes {
+    for node in graph.nodes {
         if let Some(parent) = &node.parent {
             children
                 .entry(parent.clone())
@@ -1029,18 +1074,18 @@ fn mermaid_preview(spec: &DrawioSpec) -> String {
     }
 
     let mut emitted = HashSet::new();
-    for node in &spec.nodes {
+    for node in graph.nodes {
         if node.parent.is_none() && is_group(node) {
             emit_group(&mut out, node, &ids, &by_id, &children, &mut emitted);
         }
     }
-    for node in &spec.nodes {
+    for node in graph.nodes {
         if !emitted.contains(&node.id) && !is_group(node) && node.parent.is_none() {
             emit_node(&mut out, &ids, node);
         }
     }
 
-    for edge in &spec.edges {
+    for edge in graph.edges {
         let Some(from) = ids.get(&edge.from) else {
             continue;
         };
@@ -1088,65 +1133,141 @@ fn write_vertex(
     xml.push_str("        </mxCell>\n");
 }
 
+fn resolved_pages(spec: &DrawioSpec) -> Result<Vec<DrawioGraph<'_>>, String> {
+    if spec.pages.is_empty() {
+        if spec.nodes.is_empty() {
+            return Err("drawio: nodes must not be empty".to_string());
+        }
+        check_graph_size(spec.nodes.len(), spec.edges.len())?;
+        let name = if spec.title.trim().is_empty() {
+            "Diagram".to_string()
+        } else {
+            spec.title.clone()
+        };
+        return Ok(vec![DrawioGraph {
+            name,
+            comment: spec.title.clone(),
+            width: spec.width,
+            height: spec.height,
+            direction: spec.direction.clone(),
+            nodes: &spec.nodes,
+            edges: &spec.edges,
+        }]);
+    }
+    if !spec.nodes.is_empty() || !spec.edges.is_empty() {
+        return Err("drawio: use either nodes/edges or pages, not both".to_string());
+    }
+    if spec.pages.len() > MAX_PAGES {
+        return Err(format!(
+            "drawio: too many pages ({} > {MAX_PAGES})",
+            spec.pages.len()
+        ));
+    }
+    let mut out = Vec::with_capacity(spec.pages.len());
+    let (mut total_nodes, mut total_edges) = (0usize, 0usize);
+    for (index, page) in spec.pages.iter().enumerate() {
+        total_nodes += page.nodes.len();
+        total_edges += page.edges.len();
+        check_graph_size(total_nodes, total_edges)?;
+        let name = if !page.name.trim().is_empty() {
+            page.name.trim().to_string()
+        } else if index == 0 && !spec.title.trim().is_empty() {
+            spec.title.trim().to_string()
+        } else {
+            format!("Page {}", index + 1)
+        };
+        out.push(DrawioGraph {
+            comment: name.clone(),
+            name,
+            width: page.width.unwrap_or(spec.width),
+            height: page.height.unwrap_or(spec.height),
+            direction: page.direction.clone().unwrap_or_else(|| spec.direction.clone()),
+            nodes: &page.nodes,
+            edges: &page.edges,
+        });
+    }
+    Ok(out)
+}
+
 fn build_drawio(spec: &DrawioSpec) -> Result<(String, String), String> {
-    if spec.nodes.is_empty() {
-        return Err("drawio: nodes must not be empty".to_string());
+    let pages = resolved_pages(spec)?;
+    let mut xml = String::new();
+    xml.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+    xml.push_str("<mxfile host=\"app.diagrams.net\" agent=\"office-pro\" type=\"device\">\n");
+    for (index, page) in pages.iter().enumerate() {
+        write_drawio_page(&mut xml, page, index + 1)?;
     }
-    if spec.nodes.len() > 1000 || spec.edges.len() > 2000 {
-        return Err("drawio: too many nodes or edges".to_string());
+    xml.push_str("</mxfile>\n");
+    let mut preview = String::new();
+    if pages.len() > 1 {
+        writeln!(preview, "%% preview: page 1 of {}", pages.len()).ok();
     }
-    if !spec.width.is_finite()
-        || !spec.height.is_finite()
-        || spec.width <= 0.0
-        || spec.height <= 0.0
+    preview.push_str(&mermaid_preview(&pages[0]));
+    Ok((xml, preview))
+}
+
+fn write_drawio_page(
+    xml: &mut String,
+    page: &DrawioGraph<'_>,
+    number: usize,
+) -> Result<(), String> {
+    if page.nodes.is_empty() {
+        return Err(format!("drawio: page {number} has no nodes"));
+    }
+    if !page.width.is_finite()
+        || !page.height.is_finite()
+        || page.width <= 0.0
+        || page.height <= 0.0
     {
-        return Err("drawio: page width and height must be positive".to_string());
+        return Err(format!(
+            "drawio: page {number} width and height must be positive"
+        ));
     }
 
     let mut ids = HashSet::new();
     let mut by_id: HashMap<String, &DrawioNode> = HashMap::new();
-    for node in &spec.nodes {
+    for node in page.nodes {
         if node.id.trim().is_empty() {
-            return Err("drawio: node id must not be empty".to_string());
+            return Err(format!("drawio: page {number}: node id must not be empty"));
         }
         if !ids.insert(node.id.clone()) {
-            return Err(format!("drawio: duplicate id {:?}", node.id));
+            return Err(format!("drawio: page {number}: duplicate id {:?}", node.id));
         }
         by_id.insert(node.id.clone(), node);
     }
 
     let mut edge_ids = Vec::new();
-    for (index, edge) in spec.edges.iter().enumerate() {
+    for (index, edge) in page.edges.iter().enumerate() {
         let id = edge.id.clone().unwrap_or_else(|| format!("e{}", index + 1));
         if !ids.insert(id.clone()) {
-            return Err(format!("drawio: duplicate id {id:?}"));
+            return Err(format!("drawio: page {number}: duplicate id {id:?}"));
         }
         if !by_id.contains_key(&edge.from) {
             return Err(format!(
-                "drawio: edge {id:?} has unknown source {:?}",
+                "drawio: page {number}: edge {id:?} has unknown source {:?}",
                 edge.from
             ));
         }
         if !by_id.contains_key(&edge.to) {
             return Err(format!(
-                "drawio: edge {id:?} has unknown target {:?}",
+                "drawio: page {number}: edge {id:?} has unknown target {:?}",
                 edge.to
             ));
         }
         edge_ids.push(id);
     }
 
-    for node in &spec.nodes {
+    for node in page.nodes {
         if let Some(parent) = &node.parent {
             if parent == &node.id {
                 return Err(format!(
-                    "drawio: node {:?} cannot be its own parent",
+                    "drawio: page {number}: node {:?} cannot be its own parent",
                     node.id
                 ));
             }
             if !by_id.contains_key(parent) {
                 return Err(format!(
-                    "drawio: node {:?} has unknown parent {parent:?}",
+                    "drawio: page {number}: node {:?} has unknown parent {parent:?}",
                     node.id
                 ));
             }
@@ -1155,31 +1276,23 @@ fn build_drawio(spec: &DrawioSpec) -> Result<(String, String), String> {
         let mut cursor = Some(node.id.as_str());
         while let Some(current) = cursor {
             if !seen.insert(current) {
-                return Err(format!("drawio: parent cycle at {:?}", node.id));
+                return Err(format!("drawio: page {number}: parent cycle at {:?}", node.id));
             }
             cursor = by_id.get(current).and_then(|item| item.parent.as_deref());
         }
     }
 
-    let title = if spec.title.trim().is_empty() {
-        "Diagram".to_string()
-    } else {
-        spec.title.clone()
-    };
-    let mut xml = String::new();
-    xml.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
-    xml.push_str("<mxfile host=\"app.diagrams.net\" agent=\"office-pro\" type=\"device\">\n");
     writeln!(
         xml,
-        "  <diagram id=\"page-1\" name=\"{}\">",
-        xml_escape(&title)
+        "  <diagram id=\"page-{number}\" name=\"{}\">",
+        xml_escape(&page.name)
     )
     .ok();
     writeln!(
         xml,
         "    <mxGraphModel dx=\"0\" dy=\"0\" grid=\"1\" gridSize=\"10\" guides=\"1\" tooltips=\"1\" connect=\"1\" arrows=\"1\" fold=\"1\" page=\"1\" pageScale=\"1\" pageWidth=\"{}\" pageHeight=\"{}\" math=\"0\" shadow=\"0\">",
-        number_text(spec.width),
-        number_text(spec.height)
+        number_text(page.width),
+        number_text(page.height)
     )
     .ok();
     xml.push_str("      <root>\n");
@@ -1187,7 +1300,7 @@ fn build_drawio(spec: &DrawioSpec) -> Result<(String, String), String> {
     xml.push_str("        <mxCell id=\"1\" parent=\"0\" />\n");
 
     let mut geometry: HashMap<String, (f64, f64, f64, f64)> = HashMap::new();
-    for (index, node) in spec.nodes.iter().enumerate() {
+    for (index, node) in page.nodes.iter().enumerate() {
         let parent = node.parent.as_deref().unwrap_or("1");
         let label = if node.label.is_empty() {
             node.id.as_str()
@@ -1206,7 +1319,7 @@ fn build_drawio(spec: &DrawioSpec) -> Result<(String, String), String> {
         }
         if let Some(size) = node.font_size {
             if !size.is_finite() || size <= 0.0 {
-                return Err(format!("drawio: node {:?} has invalid fontSize", node.id));
+                return Err(format!("drawio: page {number}: node {:?} has invalid fontSize", node.id));
             }
             style.push_str(&format!("fontSize={};", number_text(size)));
         }
@@ -1245,11 +1358,11 @@ fn build_drawio(spec: &DrawioSpec) -> Result<(String, String), String> {
             h = 26.0 + attr_h + method_h;
         }
         if ![x, y, w, h].iter().all(|value| value.is_finite()) || w <= 0.0 || h <= 0.0 {
-            return Err(format!("drawio: node {:?} has invalid geometry", node.id));
+            return Err(format!("drawio: page {number}: node {:?} has invalid geometry", node.id));
         }
         geometry.insert(node.id.clone(), (x, y, w, h));
         write_vertex(
-            &mut xml,
+            xml,
             &node.id,
             &drawio_label(label),
             &style,
@@ -1272,10 +1385,10 @@ fn build_drawio(spec: &DrawioSpec) -> Result<(String, String), String> {
             if attr_h > 0.0 {
                 let id = format!("{}__attrs", node.id);
                 if ids.contains(&id) {
-                    return Err(format!("drawio: generated id {id:?} collides with a node"));
+                    return Err(format!("drawio: page {number}: generated id {id:?} collides with a node"));
                 }
                 write_vertex(
-                    &mut xml,
+                    xml,
                     &id,
                     &node.attributes.join("<br>"),
                     &child_style,
@@ -1289,10 +1402,10 @@ fn build_drawio(spec: &DrawioSpec) -> Result<(String, String), String> {
             if method_h > 0.0 {
                 let id = format!("{}__methods", node.id);
                 if ids.contains(&id) {
-                    return Err(format!("drawio: generated id {id:?} collides with a node"));
+                    return Err(format!("drawio: page {number}: generated id {id:?} collides with a node"));
                 }
                 write_vertex(
-                    &mut xml,
+                    xml,
                     &id,
                     &node.methods.join("<br>"),
                     &child_style,
@@ -1306,7 +1419,7 @@ fn build_drawio(spec: &DrawioSpec) -> Result<(String, String), String> {
         }
     }
 
-    for (edge, id) in spec.edges.iter().zip(edge_ids.iter()) {
+    for (edge, id) in page.edges.iter().zip(edge_ids.iter()) {
         let mut style = String::from(
             "edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;",
         );
@@ -1325,13 +1438,13 @@ fn build_drawio(spec: &DrawioSpec) -> Result<(String, String), String> {
         if let Some(arrow) = &edge.arrow {
             style.push_str(
                 &arrow_style(arrow, false)
-                    .map_err(|error| format!("drawio: edge {id:?}: {error}"))?,
+                    .map_err(|error| format!("drawio: page {number}: edge {id:?}: {error}"))?,
             );
         }
         if let Some(arrow) = &edge.start_arrow {
             style.push_str(
                 &arrow_style(arrow, true)
-                    .map_err(|error| format!("drawio: edge {id:?}: {error}"))?,
+                    .map_err(|error| format!("drawio: page {number}: edge {id:?}: {error}"))?,
             );
         }
         let (mut exit_x, mut exit_y, mut entry_x, mut entry_y) =
@@ -1400,7 +1513,7 @@ fn build_drawio(spec: &DrawioSpec) -> Result<(String, String), String> {
             xml.push_str("            <Array as=\"points\">\n");
             for point in &edge.points {
                 if !point.x.is_finite() || !point.y.is_finite() {
-                    return Err(format!("drawio: edge {id:?} has invalid point"));
+                    return Err(format!("drawio: page {number}: edge {id:?} has invalid point"));
                 }
                 writeln!(
                     xml,
@@ -1419,15 +1532,16 @@ fn build_drawio(spec: &DrawioSpec) -> Result<(String, String), String> {
     xml.push_str("      </root>\n");
     xml.push_str("    </mxGraphModel>\n");
     xml.push_str("  </diagram>\n");
-    xml.push_str("</mxfile>\n");
-    Ok((xml, mermaid_preview(spec)))
+    Ok(())
 }
 
-fn write_drawio(source: &str, output: &Path) -> Result<Vec<u8>, String> {
+/// Writes the `.drawio` XML and, unless it already exists, a Mermaid preview
+/// next to the input spec (so package workspaces keep it under `temp/`).
+fn write_drawio(source: &str, input: &Path) -> Result<Vec<u8>, String> {
     let spec: DrawioSpec =
         serde_json::from_str(source).map_err(|error| format!("drawio: invalid JSON: {error}"))?;
     let (xml, preview) = build_drawio(&spec)?;
-    let preview_path = output.with_extension("mmd");
+    let preview_path = input.with_extension("mmd");
     if preview_path.exists() {
         eprintln!(
             "drawio: preview already exists, not overwritten: {}",
@@ -1495,6 +1609,90 @@ mod drawio_tests {
         assert!(xml.contains("style=\"swimlane;"));
         assert!(xml.contains("parent=\"lane\""));
         assert!(mmd.contains("subgraph lane[\"Lane\"]"));
+    }
+
+    #[test]
+    fn builds_multiple_pages_with_names_sizes_and_shared_ids() {
+        let value = json!({
+            "title": "System",
+            "pages": [
+                {"name": "Context", "nodes": [{"id": "a", "label": "A"}]},
+                {
+                    "name": "Deploy",
+                    "direction": "TD",
+                    "width": 1200,
+                    "height": 800,
+                    "nodes": [
+                        {"id": "a", "label": "A again"},
+                        {"id": "b", "label": "B"}
+                    ],
+                    "edges": [{"from": "a", "to": "b"}]
+                }
+            ]
+        });
+        let (xml, mmd) = build_drawio(&spec(value)).unwrap();
+        assert_eq!(xml.matches("<mxfile").count(), 1);
+        assert_eq!(xml.matches("<mxGraphModel").count(), 2);
+        assert!(xml.contains("<diagram id=\"page-1\" name=\"Context\">"));
+        assert!(xml.contains("<diagram id=\"page-2\" name=\"Deploy\">"));
+        assert!(xml.contains("pageWidth=\"1600\""));
+        assert!(xml.contains("pageWidth=\"1200\""));
+        assert!(mmd.contains("%% preview: page 1 of 2"));
+        assert!(mmd.contains("flowchart LR"));
+        assert!(!mmd.contains("flowchart TD"));
+    }
+
+    #[test]
+    fn multi_page_spec_rejects_flat_graph_and_empty_pages() {
+        let both = json!({
+            "nodes": [{"id": "a"}],
+            "pages": [{"nodes": [{"id": "b"}]}]
+        });
+        assert!(build_drawio(&spec(both)).is_err());
+
+        let empty_page = json!({"pages": [{"nodes": []}]});
+        assert!(build_drawio(&spec(empty_page)).is_err());
+
+        let unnamed = json!({
+            "title": "Root",
+            "pages": [{"nodes": [{"id": "a"}]}, {"nodes": [{"id": "b"}]}]
+        });
+        let (xml, _) = build_drawio(&spec(unnamed)).unwrap();
+        assert!(xml.contains("name=\"Root\""));
+        assert!(xml.contains("name=\"Page 2\""));
+    }
+
+    #[test]
+    fn multi_page_enforces_aggregate_limits() {
+        let nodes: Vec<Value> = (0..600).map(|i| json!({"id": format!("n{i}")})).collect();
+        let value = json!({"pages": [{"nodes": nodes.clone()}, {"nodes": nodes}]});
+        let error = build_drawio(&spec(value)).unwrap_err();
+        assert!(error.contains("too many nodes"), "{error}");
+    }
+
+    #[test]
+    fn page_names_cannot_break_the_mermaid_preview() {
+        let value = json!({
+            "pages": [{
+                "name": "A\nclick x\n%%{init: {}}%%",
+                "nodes": [{"id": "a", "label": "A"}]
+            }]
+        });
+        let (_, mmd) = build_drawio(&spec(value)).unwrap();
+        assert!(mmd.contains("%% A click x"));
+        assert!(!mmd.lines().any(|line| line.starts_with("click")));
+        assert!(!mmd.lines().any(|line| line.starts_with("%%{")));
+    }
+
+    #[test]
+    fn omitted_page_nodes_and_empty_flat_spec_use_clear_errors() {
+        let omitted = json!({"pages": [{}]});
+        let error = build_drawio(&spec(omitted)).unwrap_err();
+        assert!(error.contains("page 1 has no nodes"), "{error}");
+
+        let empty = json!({"nodes": []});
+        let error = build_drawio(&spec(empty)).unwrap_err();
+        assert!(error.contains("nodes must not be empty"), "{error}");
     }
 
     #[test]
@@ -1616,14 +1814,14 @@ mod drawio_tests {
             std::env::temp_dir().join(format!("diagram-render-preview-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let output = dir.join("diagram.drawio");
+        let input = dir.join("diagram.json");
         let preview = dir.join("diagram.mmd");
         std::fs::write(&preview, "user authored").unwrap();
         let source = json!({
             "nodes": [{"id": "a", "label": "A"}]
         })
         .to_string();
-        write_drawio(&source, &output).unwrap();
+        write_drawio(&source, &input).unwrap();
         assert_eq!(std::fs::read_to_string(&preview).unwrap(), "user authored");
         let _ = std::fs::remove_dir_all(&dir);
     }

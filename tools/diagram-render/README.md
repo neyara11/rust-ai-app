@@ -10,8 +10,9 @@ diagram-render.exe drawio --input diagram.json --output diagram.drawio
 ```
 
 The output extension selects PNG or SVG for Mermaid. `drawio` writes uncompressed
-`.drawio` XML and, when it does not already exist, an `<output>.mmd` Mermaid
-preview next to the output file. An existing preview is never overwritten.
+`.drawio` XML and, when it does not already exist, an `.mmd` Mermaid preview next
+to the input spec (packages keep it under `temp/`). An existing preview is never
+overwritten.
 
 ## Mermaid
 
@@ -47,9 +48,9 @@ Chart.js types in the chat, so the documented format uses the canonical form. Un
 ## draw.io
 
 `drawio` takes a JSON graph and writes uncompressed `.drawio` XML suitable for
-`app.diagrams.net` and the draw.io editor. It also writes a Mermaid preview to
-the output path with `.mmd` instead of `.drawio`, unless that preview already
-exists.
+`app.diagrams.net` and the draw.io editor. It also writes a Mermaid preview next
+to the input spec, replacing its extension with `.mmd`, unless that preview
+already exists.
 
 ```json
 {
@@ -61,6 +62,39 @@ exists.
     {"id": "payments", "label": "Payments", "parent": "lane", "x": 40, "y": 60}
   ],
   "edges": [{"from": "users", "to": "payments", "label": "API"}]
+}
+```
+
+Multi-page files use `pages` instead of the flat `nodes`/`edges` (using both is
+an error). Each page may override `name`, `width`, `height` and `direction`;
+anything omitted falls back to the top-level values, an empty name becomes
+`Page N` (page 1 also accepts the top-level `title`), and up to 100 pages are
+allowed. Node and edge IDs are validated per page, so the same ID may appear on
+different pages. The whole file still shares one budget of 1000 nodes and 2000
+edges, and the `.mmd` preview describes page 1 only.
+
+```json
+{
+  "title": "Monitoring",
+  "width": 1600,
+  "height": 900,
+  "pages": [
+    {
+      "name": "Context",
+      "nodes": [{"id": "users", "label": "Users"}]
+    },
+    {
+      "name": "Deploy",
+      "width": 1200,
+      "height": 800,
+      "direction": "TD",
+      "nodes": [
+        {"id": "api", "label": "API"},
+        {"id": "db", "label": "DB", "shape": "cylinder"}
+      ],
+      "edges": [{"from": "api", "to": "db"}]
+    }
+  ]
 }
 ```
 
