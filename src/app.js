@@ -473,6 +473,7 @@ const ctx = {
   promptNavRaf: 0,
   historySelection: new Set(),
   historyQuery: "",
+  historyPage: 0,
 };
 
 const THEME_KEY = "theme";
@@ -1785,10 +1786,7 @@ function getStartersForApp(appId) {
       "Покажи примеры конфигурации Streamable HTTP MCP",
     ];
   }
-  return [
-    "Какие инструменты доступны в этом пакете?",
-    "Помоги подготовить итоговый отчёт по сессии",
-  ];
+  return ["Какие инструменты доступны в этом пакете?"];
 }
 
 /** Human duration for long turns: `12 с`, `7м 12с`, `1ч 05м`. */
@@ -3155,17 +3153,23 @@ function showCatalog() {
   setViewTitle("Каталог агентов");
 }
 
-/** Switches between the chat, tools and settings tabs inside an open app. */
+/** Switches between the chat, tools, history and settings tabs inside an open app. */
 function showWorkspaceTab(name) {
   document
     .querySelectorAll(".ws-tab")
     .forEach((tab) => tab.classList.toggle("active", tab.dataset.ws === name));
-  for (const key of ["chat", "tools", "settings"]) {
+  for (const key of ["chat", "tools", "history", "settings"]) {
     const body = $(`ws-${key}`);
     if (body) body.hidden = key !== name;
   }
   if (name !== "chat") hidePromptPreview();
   if (name === "settings") guard(refreshAppSettings);
+  if (name === "history") {
+    ctx.historySelection = new Set();
+    ctx.historyPage = 0;
+    renderHistoryManager();
+    guard(refreshHistory);
+  }
   if (name === "chat") {
     $("chat-text").focus();
   }
@@ -3173,6 +3177,12 @@ function showWorkspaceTab(name) {
   if (back) {
     back.title = name === "chat" ? "Вернуться к каталогу" : "Вернуться к диалогу";
   }
+}
+
+/** Reloads the session list and repaints the history tab. */
+async function refreshHistory() {
+  await refreshChats();
+  renderHistoryManager();
 }
 
 /** Returns to the chat of the selected app (the engine keeps running). */
@@ -3393,6 +3403,8 @@ function historyUpdatedLabel(updated) {
   });
 }
 
+const HISTORY_PAGE_SIZE = 10;
+
 function historyVisibleChats() {
   const query = (ctx.historyQuery || "").trim().toLowerCase();
   const archived = archivedChatIds(ctx.appId);
@@ -3405,14 +3417,22 @@ function historyVisibleChats() {
   );
 }
 
+function historyPageCount(total) {
+  return Math.max(1, Math.ceil(total / HISTORY_PAGE_SIZE));
+}
+
 function renderHistoryManager() {
   const list = $("history-list");
   if (!list) return;
   const chats = historyVisibleChats();
+  const pageCount = historyPageCount(chats.length);
+  ctx.historyPage = Math.min(Math.max(0, ctx.historyPage || 0), pageCount - 1);
+  const start = ctx.historyPage * HISTORY_PAGE_SIZE;
+  const pageChats = chats.slice(start, start + HISTORY_PAGE_SIZE);
   const archived = archivedChatIds(ctx.appId);
   const pinned = new Set(pinnedChatIds());
   list.innerHTML = "";
-  for (const chat of chats) {
+  for (const chat of pageChats) {
     const row = document.createElement("label");
     row.className = "history-row";
     const check = document.createElement("input");
@@ -3455,12 +3475,23 @@ function renderHistoryManager() {
   }
   const selectAll = $("history-select-all");
   if (selectAll) {
-    const selectedVisible = chats.filter((chat) => ctx.historySelection.has(chat.id)).length;
-    selectAll.checked = chats.length > 0 && selectedVisible === chats.length;
-    selectAll.indeterminate = selectedVisible > 0 && selectedVisible < chats.length;
+    const selectedOnPage = pageChats.filter((chat) => ctx.historySelection.has(chat.id)).length;
+    selectAll.checked = pageChats.length > 0 && selectedOnPage === pageChats.length;
+    selectAll.indeterminate = selectedOnPage > 0 && selectedOnPage < pageChats.length;
+    selectAll.disabled = pageChats.length === 0;
   }
   const count = $("history-count");
   if (count) count.textContent = `${ctx.historySelection.size} выбрано`;
+  const pageLabel = $("history-page");
+  if (pageLabel) {
+    pageLabel.textContent = chats.length
+      ? `${ctx.historyPage + 1} / ${pageCount} · всего ${chats.length}`
+      : "0 / 0";
+  }
+  const prev = $("history-prev");
+  if (prev) prev.disabled = ctx.historyPage <= 0 || !chats.length;
+  const next = $("history-next");
+  if (next) next.disabled = !chats.length || ctx.historyPage >= pageCount - 1;
   const hasSelection = ctx.historySelection.size > 0;
   for (const id of ["history-pin", "history-unpin", "history-archive", "history-unarchive", "history-delete"]) {
     const button = $(id);
@@ -3470,35 +3501,13 @@ function renderHistoryManager() {
   if (clear) clear.disabled = !(ctx.chats || []).length;
 }
 
-function openHistoryManager() {
-  if (!ctx.appId) return;
-  if (!(ctx.chats || []).length) {
-    guard(async () => {
-      await refreshChats();
-      if (ctx.appId) openHistoryManagerNow();
-    });
-    return;
-  }
-  openHistoryManagerNow();
-}
-
-function openHistoryManagerNow() {
+/** Clears the history tab state; the tab itself is an ordinary workspace view. */
+function closeHistoryManager() {
   ctx.historySelection = new Set();
+  ctx.historyPage = 0;
   ctx.historyQuery = "";
   const input = $("history-search-input");
   if (input) input.value = "";
-  const showArchived = $("history-show-archived");
-  if (showArchived) showArchived.checked = true;
-  const overlay = $("history-overlay");
-  if (overlay) overlay.hidden = false;
-  renderHistoryManager();
-  if (input) input.focus();
-}
-
-function closeHistoryManager() {
-  const overlay = $("history-overlay");
-  if (overlay) overlay.hidden = true;
-  ctx.historySelection = new Set();
 }
 
 function historySelectedIds() {
@@ -6029,9 +6038,9 @@ function bind() {
 
   document.addEventListener("keydown", (event) => {
     if (event.key === "Escape") {
-      const historyOverlay = $("history-overlay");
-      if (historyOverlay && !historyOverlay.hidden) {
-        closeHistoryManager();
+      const historyTab = document.querySelector('.ws-tab[data-ws="history"].active');
+      if (historyTab) {
+        showWorkspaceTab("chat");
         return;
       }
       const searchBar = $("chat-search-bar");
@@ -6807,23 +6816,37 @@ function bindTemplatesUi() {
 }
 
 function bindHistoryUi() {
-  $("history-manage").addEventListener("click", openHistoryManager);
-  $("history-close").addEventListener("click", closeHistoryManager);
-  $("history-overlay").addEventListener("mousedown", (event) => {
-    if (event.target === $("history-overlay")) closeHistoryManager();
-  });
   $("history-search-input").addEventListener("input", () => {
     ctx.historyQuery = $("history-search-input").value;
+    ctx.historyPage = 0;
     renderHistoryManager();
   });
-  $("history-show-archived").addEventListener("change", renderHistoryManager);
+  $("history-show-archived").addEventListener("change", () => {
+    ctx.historyPage = 0;
+    renderHistoryManager();
+  });
   $("history-select-all").addEventListener("change", (event) => {
-    const visible = historyVisibleChats();
-    for (const chat of visible) {
+    const chats = historyVisibleChats();
+    const start = ctx.historyPage * HISTORY_PAGE_SIZE;
+    const page = chats.slice(start, start + HISTORY_PAGE_SIZE);
+    for (const chat of page) {
       if (event.target.checked) ctx.historySelection.add(chat.id);
       else ctx.historySelection.delete(chat.id);
     }
     renderHistoryManager();
+  });
+  $("history-prev").addEventListener("click", () => {
+    if (ctx.historyPage > 0) {
+      ctx.historyPage -= 1;
+      renderHistoryManager();
+    }
+  });
+  $("history-next").addEventListener("click", () => {
+    const pageCount = historyPageCount(historyVisibleChats().length);
+    if (ctx.historyPage < pageCount - 1) {
+      ctx.historyPage += 1;
+      renderHistoryManager();
+    }
   });
   $("history-pin").addEventListener("click", () => historySetPinned(true));
   $("history-unpin").addEventListener("click", () => historySetPinned(false));

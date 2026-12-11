@@ -161,39 +161,44 @@ try {
   await page.fill("#chat-text", "");
   await page.click("#chat-templates-btn");
 
-  // History manager is a separate panel, not inline selection in the sidebar.
-  await page.click("#history-manage");
-  await page.waitForSelector("#history-overlay:not([hidden])");
+  // History is an ordinary workspace tab with a paginated list, not a modal.
+  await page.click('.ws-tab[data-ws="history"]');
+  await page.waitForSelector("#ws-history:not([hidden])");
+  await page.screenshot({ path: join(SHOT_DIR, "history-1180x900.png") });
   assert(
     (await page.locator("#history-list .history-row").count()) > 0,
-    "history manager did not list chats",
+    "history tab did not list chats",
   );
-  await page.click("#history-close");
-  assert(await page.locator("#history-overlay").isHidden(), "history manager did not close");
+  assert(
+    await page.locator("#history-prev").isDisabled(),
+    "previous page must be disabled on the first page",
+  );
+  await page.click("#ws-back");
+  assert(await page.locator("#ws-chat").isVisible(), "workspace back did not return to chat");
 
   // Archive hides chats from the sidebar; unarchive restores them.
-  await page.click("#history-manage");
+  await page.click('.ws-tab[data-ws="history"]');
   await page.click("#history-select-all");
   await page.click("#history-archive");
-  await page.click("#history-close");
+  await page.click("#ws-back");
   assert(
     (await page.locator("#chat-list .chat-item").count()) === 0,
     "archived chats are still visible in the sidebar",
   );
-  await page.click("#history-manage");
+  await page.click('.ws-tab[data-ws="history"]');
   await page.click("#history-select-all");
   await page.click("#history-unarchive");
-  await page.click("#history-close");
+  await page.click("#ws-back");
   assert(
     (await page.locator("#chat-list .chat-item").count()) > 0,
     "unarchived chats did not return to the sidebar",
   );
 
-  // Deleting a chat from the history panel removes it and keeps a valid current chat.
+  // Deleting a chat from the history tab removes it and keeps a valid current chat.
   await page.click("#chat-new");
   await page.waitForFunction(() => ctx.chats && ctx.chats.length >= 2);
   const newChatId = await page.evaluate(() => ctx.chatId);
-  await page.click("#history-manage");
+  await page.click('.ws-tab[data-ws="history"]');
   await page.evaluate((id) => {
     ctx.historySelection = new Set([id]);
     renderHistoryManager();
@@ -205,10 +210,10 @@ try {
     (id) => !(ctx.chats || []).some((chat) => chat.id === id),
     newChatId,
   );
-  await page.click("#history-close");
+  await page.click("#ws-back");
   assert(
     (await page.locator("#chat-list .chat-item").count()) > 0,
-    "deleting from the history panel removed every chat",
+    "deleting from the history tab removed every chat",
   );
 
   // Unread badge is driven by the background-completion store.
