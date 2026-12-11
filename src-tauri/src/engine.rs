@@ -13,7 +13,8 @@ use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const DISABLED_BUILTINS: &[&str] = &[
@@ -509,11 +510,44 @@ const MAX_WAITING_ASKS: usize = 16;
 const TARGET_VALUE_MAX_CHARS: usize = 160;
 const TARGET_MAX_CHARS: usize = 240;
 
-const TOOL_MARKUP_NOTE: &str = "Модель попыталась вызвать недоступный инструмент; служебная разметка скрыта. Проверьте, что пакету разрешены нужные tools/file_scopes.";
+const TOOL_MARKUP_NOTE: &str = "Ответ содержал вызов инструмента служебной разметкой вместо реального вызова; разметка скрыта. Инструменты переподключатся перед следующим запросом.";
+
+/// A long pause can leave the engine's stdio MCP client on a dead connection.
+/// It then reports no tools, the model writes the call as plain text, and only
+/// a full app restart used to recover. Reconnecting the tool server before the
+/// first turn after such a pause does the same thing without the restart.
+const MCP_IDLE_RECONNECT_SECS: u64 = 10 * 60;
 
 fn has_tool_markup(text: &str) -> bool {
-    let lowered = text.to_lowercase();
-    lowered.contains("<||dsml||") || lowered.contains("<|dsml|")
+    // The encoding depends on the model: DeepSeek emits DSML (ASCII or
+    // fullwidth U+FF5C pipes, sometimes with spaces), Qwen 2.5 uses
+    // ✿FUNCTION✿/✿ARGS✿, Mistral uses [TOOL_CALLS], and the rest fall back to a
+    // `<tool_call>`/`<function=>` block. Normalize before matching so a raw
+    // call never reaches the chat.
+    let lowered = text.to_lowercase().replace('\u{ff5c}', "|");
+    let squeezed: String = lowered.chars().filter(|ch| !ch.is_whitespace()).collect();
+    if squeezed.contains("<||dsml||")
+        || squeezed.contains("<|dsml|")
+        || squeezed.contains("</|dsml|")
+    {
+        return true;
+    }
+    const WRAPPERS: &[&str] = &[
+        "<tool_call",
+        "<tool_calls",
+        "<function_call",
+        "<|tool_call|>",
+        "<|python_tag|>",
+        "[tool_calls]",
+        "✿function✿",
+        "✿args✿",
+        "<|start_action|>",
+    ];
+    if WRAPPERS.iter().any(|marker| lowered.contains(marker)) {
+        return true;
+    }
+    lowered.contains("<function=")
+        && (lowered.contains("<parameter=") || lowered.contains("</function>"))
 }
 
 fn clean_text(text: String) -> String {
@@ -522,6 +556,25 @@ fn clean_text(text: String) -> String {
     } else {
         text
     }
+}
+
+/// True when the assistant message carries a tool call as plain text. Used to
+/// remember that the tool path broke, so the next turn reconnects the gateway.
+fn response_has_tool_markup(response: &Value) -> bool {
+    response
+        .get("parts")
+        .and_then(Value::as_array)
+        .map(|parts| {
+            parts.iter().any(|part| {
+                part.get("type").and_then(Value::as_str) == Some("text")
+                    && part
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .map(has_tool_markup)
+                        .unwrap_or(false)
+            })
+        })
+        .unwrap_or(false)
 }
 
 fn squash_ws(value: &str) -> String {
@@ -908,6 +961,15 @@ pub struct Engine {
     pub app_name: String,
     pub app_version: String,
     pub token_id: String,
+    /// The engine config declares one MCP server (`platform`) fronting every
+    /// tool. When it is absent there is nothing to reconnect.
+    tools_enabled: bool,
+    /// Epoch millis of the last finished turn, shared with session snapshots so
+    /// a long pause can be measured without the engine process.
+    last_turn: Arc<AtomicU64>,
+    /// Set when a turn's answer was tool-call markup as text; the next turn
+    /// reconnects the tool server even when the engine still says "connected".
+    markup_retry: Arc<AtomicBool>,
     artifact_dir: PathBuf,
     pid_file: PathBuf,
 }
@@ -1115,6 +1177,16 @@ pub struct RetryNotice {
     pub max_attempts: u32,
     pub delay_ms: u64,
     pub message: String,
+}
+
+/// Marks a turn as finished for the idle-based tool reconnect, including when
+/// the turn fails: a retry loop must still reset the idle clock.
+struct TurnEnd(Arc<AtomicU64>);
+
+impl Drop for TurnEnd {
+    fn drop(&mut self) {
+        self.0.store(now_millis(), Ordering::Relaxed);
+    }
 }
 
 fn now_millis() -> u64 {
@@ -2209,6 +2281,11 @@ impl Engine {
                 &user,
                 policy_override,
             )?;
+        let memory_enabled = cfg.memory_apps.iter().any(|id| id == &app.app_id);
+        let tools_enabled =
+            !proxy::gateway_tool_names(&app, &package_dir, memory_enabled).is_empty();
+        let last_turn = Arc::new(AtomicU64::new(0));
+        let markup_retry = Arc::new(AtomicBool::new(false));
         engine_envs.push(("ECO_AGENT_TOKEN".to_string(), token.token.clone()));
         engine_envs.push(("ECO_AGENT_USER".to_string(), user.clone()));
 
@@ -2342,6 +2419,9 @@ impl Engine {
             app_name: app.name.clone(),
             app_version: app.version.clone(),
             token_id: token.token_id.clone(),
+            tools_enabled,
+            last_turn,
+            markup_retry,
             artifact_dir,
             pid_file,
         })
@@ -2388,6 +2468,9 @@ impl Engine {
             app_name: self.app_name.clone(),
             app_version: self.app_version.clone(),
             token_id: self.token_id.clone(),
+            tools_enabled: self.tools_enabled,
+            last_turn: self.last_turn.clone(),
+            markup_retry: self.markup_retry.clone(),
         }
     }
 
@@ -2422,6 +2505,9 @@ pub struct ChatSession {
     pub app_name: String,
     pub app_version: String,
     pub token_id: String,
+    tools_enabled: bool,
+    last_turn: Arc<AtomicU64>,
+    markup_retry: Arc<AtomicBool>,
 }
 
 impl ChatSession {
@@ -2584,8 +2670,14 @@ impl ChatSession {
             .unwrap_or_else(|| self.model_id.clone());
         let max_attempts = policy.delays_ms.len() as u32 + 1;
         let mut attempt = 1u32;
+        // Reset the idle clock when this turn ends, however it ends.
+        let _turn_end = TurnEnd(self.last_turn.clone());
         loop {
             let attempt_started_ms = now_millis();
+            // A dropped tool connection leaves the model without native tools,
+            // so it writes the call as text. Reconnect before the first attempt
+            // (and verify on every retry) instead of asking for a restart.
+            self.ensure_tools(attempt == 1)?;
             self.begin_turn();
             let started = Instant::now();
             let request_id = identity::new_request_id();
@@ -2599,6 +2691,11 @@ impl ChatSession {
             };
             let Some((reason, audit_response)) = failure else {
                 let response = raw.expect("successful turn after error check");
+                // A turn that answered with tool-call markup did not run its
+                // tools: reconnect the gateway before the next attempt.
+                if response_has_tool_markup(&response) {
+                    self.markup_retry.store(true, Ordering::Relaxed);
+                }
                 self.audit_llm(&request_id, variant, took_ms, &response, None, &provider_id);
                 return Ok(());
             };
@@ -2726,6 +2823,95 @@ impl ChatSession {
         if std::fs::write(&tmp, identity::new_request_id()).is_ok() {
             let _ = std::fs::rename(&tmp, &path);
         }
+    }
+
+    /// Makes sure the single platform tool server is connected before a turn.
+    /// After a long pause the engine's stdio MCP client can keep a dead
+    /// connection: every tool silently disappears, and the model answers by
+    /// writing the call markup as plain text. Asking for the server status and
+    /// reconnecting is exactly what a full app restart used to achieve.
+    ///
+    /// `after_idle` is true on the first attempt of a turn. A long gap since
+    /// the previous turn then forces a reconnect even when the engine still
+    /// calls the server "connected", because the transport may already be dead
+    /// without the client noticing.
+    fn ensure_tools(&self, after_idle: bool) -> Result<()> {
+        if !self.tools_enabled {
+            return Ok(());
+        }
+        let agent = health_agent();
+        let server = self.tool_server(&agent)?;
+        let status = |server: &Value| {
+            server
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("missing")
+                .to_string()
+        };
+        let before = status(&server);
+        // A previous markup answer is itself proof the tool path broke; force a
+        // reconnect even when the client still reports "connected".
+        let markup = after_idle && self.markup_retry.swap(false, Ordering::Relaxed);
+        let idle = after_idle && self.idle_secs() >= MCP_IDLE_RECONNECT_SECS;
+        if before == "connected" && !idle && !markup {
+            return Ok(());
+        }
+
+        // Re-initializing the stdio server also re-runs `tools/list`, so the
+        // engine sees the tool set again. The call is idempotent.
+        let connect = health_agent();
+        let _ = http(
+            &connect,
+            &self.base,
+            &self.auth,
+            "POST",
+            &format!("/mcp/{}/connect", proxy::SERVER_NAME),
+            None,
+        );
+        let mut last = server;
+        for _ in 0..10 {
+            last = self.tool_server(&connect)?;
+            if status(&last) == "connected" {
+                crate::commands::audit(
+                    &self.home,
+                    &self.app_id,
+                    json!({
+                        "ts": crate::artifacts::now_secs(),
+                        "app_id": self.app_id,
+                        "app_version": self.app_version,
+                        "source": "platform",
+                        "action": "tool_reconnect",
+                        "token_id": self.token_id,
+                        "session": self.session_id,
+                        "previous": before,
+                        "idle_secs": self.idle_secs()
+                    }),
+                );
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(300));
+        }
+        let detail = last
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("no error detail");
+        Err(Error::Msg(format!(
+            "tool gateway did not reconnect ({before}: {detail}); close and reopen the chat to retry"
+        )))
+    }
+
+    fn tool_server(&self, agent: &ureq::Agent) -> Result<Value> {
+        let status = http(agent, &self.base, &self.auth, "GET", "/mcp", None)?;
+        Ok(status.get(proxy::SERVER_NAME).cloned().unwrap_or(Value::Null))
+    }
+
+    /// Seconds since the previous turn finished. Zero before the first turn.
+    fn idle_secs(&self) -> u64 {
+        let last = self.last_turn.load(Ordering::Relaxed);
+        if last == 0 {
+            return 0;
+        }
+        now_millis().saturating_sub(last) / 1000
     }
 
     fn prompt_raw(
@@ -4331,6 +4517,9 @@ mod tests {
             app_name: "Demo".to_string(),
             app_version: "0.1.0".to_string(),
             token_id: "tok".to_string(),
+            tools_enabled: false,
+            last_turn: Arc::new(AtomicU64::new(0)),
+            markup_retry: Arc::new(AtomicBool::new(false)),
         };
         let response = session.open_event_stream(None).unwrap();
         let stop = AtomicBool::new(false);
@@ -4469,8 +4658,40 @@ mod tests {
     fn raw_tool_markup_is_replaced_with_a_notice() {
         assert_eq!(clean_text("обычный ответ".to_string()), "обычный ответ");
         let cleaned = clean_text("<||DSML|| calls><||DSML|| invoke name=\"bash\">".to_string());
-        assert!(cleaned.contains("недоступный инструмент"));
+        assert!(cleaned.contains("служебной разметкой"));
         assert!(!cleaned.contains("DSML"));
+    }
+
+    #[test]
+    fn gateway_tool_markup_variants_are_detected() {
+        // Fullwidth pipes (U+FF5C), with and without spaces, are normalized.
+        assert!(has_tool_markup("<| DSML | calls><| DSML | invoke name=\"search\">"));
+        assert!(has_tool_markup("</| DSML | invoke></| DSML | calls>"));
+        assert!(has_tool_markup(
+            "<\u{ff5c}DSML\u{ff5c}calls><\u{ff5c}DSML\u{ff5c}invoke name=\"search\">"
+        ));
+        // Generic XML-style call block used when native tool calls are absent.
+        assert!(has_tool_markup(
+            "<tool_call>\n<function=platform_opensearch_logs>\n<parameter=action>\ndump\n</parameter>"
+        ));
+        assert!(has_tool_markup(
+            "<tool_call>\n{\"name\": \"platform_search\", \"arguments\": {}}\n</tool_call>"
+        ));
+        // Qwen 2.5 and Mistral function-call markers.
+        assert!(has_tool_markup("✿FUNCTION✿: platform_search\n✿ARGS✿: {\"q\":\"x\"}"));
+        assert!(has_tool_markup("✿ARGS✿: {\"q\":\"x\"}"));
+        assert!(has_tool_markup("[TOOL_CALLS] [{\"name\": \"platform_search\"}]"));
+        // A quoted tag in ordinary prose is not a call.
+        assert!(!has_tool_markup("используй <function=name> только в примерах"));
+        assert!(!has_tool_markup("обычный ответ"));
+        // The response scan looks only at text parts.
+        let call = json!({ "parts": [
+            { "type": "reasoning", "text": "думаю" },
+            { "type": "text", "text": "<tool_call><function=platform_x><parameter=a>1</parameter>" }
+        ]});
+        assert!(response_has_tool_markup(&call));
+        let plain = json!({ "parts": [{ "type": "text", "text": "готово" }] });
+        assert!(!response_has_tool_markup(&plain));
     }
 
     #[test]
@@ -4550,6 +4771,9 @@ mod tests {
             app_name: "Demo".to_string(),
             app_version: "0.1.0".to_string(),
             token_id: "tok".to_string(),
+            tools_enabled: false,
+            last_turn: Arc::new(AtomicU64::new(0)),
+            markup_retry: Arc::new(AtomicBool::new(false)),
         }
     }
 
