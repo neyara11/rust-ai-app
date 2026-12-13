@@ -811,6 +811,12 @@ fn resolve_identity(home: &Path, app: &Manifest) -> Result<ProxyIdentity> {
                 "agent token is missing: the tool gateway refuses to start".to_string(),
             )
         })?;
+    // The engine passes its token once, at start, and a reconnect can spawn this
+    // gateway hours later. Extend the existing record (revocation still wins)
+    // instead of minting a new token, so the engine, keeper and gateway keep one
+    // identity; otherwise every spawn after a long idle dies here and the tools
+    // stay down until the engine itself is restarted.
+    let _ = crate::identity::extend_raw(home, &token, crate::identity::DEFAULT_TTL_SECS)?;
     let record = crate::identity::validate(home, &token)?;
     if record.app_id != app.app_id {
         return msg(format!(
@@ -1446,46 +1452,29 @@ impl Proxy {
     /// Returns the MCP `tools/call` result object and the audit metadata.
     fn call(&mut self, name: &str, arguments: Value) -> Result<(Value, usize, bool)> {
         // Long-lived gateway: a token revoked or expired after start must not
-        // keep working. Expiry is renewable (the engine got one token at start);
-        // revocation is not.
-        match crate::identity::renew_if_expired(&self.home, &self.identity.raw) {
-            Ok(Some(issued)) => {
-                let previous = std::mem::replace(&mut self.identity.token_id, issued.token_id);
-                self.identity.raw = issued.token;
-                crate::commands::audit(
-                    &self.home,
-                    &self.app.app_id,
-                    json!({
-                        "ts": crate::artifacts::now_secs(),
-                        "app_id": self.app.app_id,
-                        "app_version": self.app.version,
-                        "source": "platform",
-                        "action": "token_renew",
-                        "previous_token_id": previous,
-                        "token_id": self.identity.token_id,
-                        "expires_at": issued.expires_at
-                    }),
-                );
-            }
-            Ok(None) => {}
-            Err(e) => {
-                crate::commands::audit(
-                    &self.home,
-                    &self.app.app_id,
-                    json!({
-                        "ts": crate::artifacts::now_secs(),
-                        "app_id": self.app.app_id,
-                        "app_version": self.app.version,
-                        "source": "agent",
-                        "action": "tool_denied",
-                        "token_id": self.identity.token_id,
-                        "reason": e.to_string()
-                    }),
-                );
-                return Err(e);
-            }
+        // keep working. Expiry is extendable in place (the engine's fixed raw
+        // token cannot be replaced without a restart); revocation is not.
+        if let Err(e) = crate::identity::extend_raw(
+            &self.home,
+            &self.identity.raw,
+            crate::identity::DEFAULT_TTL_SECS,
+        ) {
+            crate::commands::audit(
+                &self.home,
+                &self.app.app_id,
+                json!({
+                    "ts": crate::artifacts::now_secs(),
+                    "app_id": self.app.app_id,
+                    "app_version": self.app.version,
+                    "source": "agent",
+                    "action": "tool_denied",
+                    "token_id": self.identity.token_id,
+                    "reason": e.to_string()
+                }),
+            );
+            return Err(e);
         }
-        // Re-check the (possibly renewed) raw token on every tool call.
+        // Re-check the (possibly extended) raw token on every tool call.
         if let Err(e) = crate::identity::validate(&self.home, &self.identity.raw) {
             crate::commands::audit(
                 &self.home,

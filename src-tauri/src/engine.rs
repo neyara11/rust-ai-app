@@ -517,6 +517,20 @@ const TOOL_MARKUP_NOTE: &str = "Ответ содержал вызов инст�
 /// a full app restart used to recover. Reconnecting the tool server before the
 /// first turn after such a pause does the same thing without the restart.
 const MCP_IDLE_RECONNECT_SECS: u64 = 10 * 60;
+/// A reconnect spawns a fresh gateway process, so a cold start after a long
+/// pause can take longer than one short poll. Try several rounds and drop a
+/// failed client first instead of giving up after a single attempt.
+const MCP_RECONNECT_ROUNDS: u32 = 3;
+const MCP_RECONNECT_POLLS: usize = 10;
+const MCP_RECONNECT_POLL_MS: u64 = 500;
+const MCP_RECONNECT_BACKOFF_MS: u64 = 500;
+/// While an engine is alive its token must not expire: the raw token lives in
+/// the engine environment and cannot be replaced without a restart. Extending
+/// the record keeps both the proxy and a late gateway spawn valid no matter how
+/// long the chat stays idle. Token lifetime is therefore bounded by the engine
+/// process lifetime, not by a fixed cap; per-token and per-app revocation stay
+/// the controls that stop a live engine.
+const TOKEN_KEEP_REFRESH_SECS: u64 = 6 * 60 * 60;
 
 fn has_tool_markup(text: &str) -> bool {
     // The encoding depends on the model: DeepSeek emits DSML (ASCII or
@@ -970,6 +984,8 @@ pub struct Engine {
     /// Set when a turn's answer was tool-call markup as text; the next turn
     /// reconnects the tool server even when the engine still says "connected".
     markup_retry: Arc<AtomicBool>,
+    /// Stops the background token keeper when this engine is dropped.
+    token_keep: Arc<AtomicBool>,
     artifact_dir: PathBuf,
     pid_file: PathBuf,
 }
@@ -1026,6 +1042,7 @@ impl Drop for ChildGuard {
 
 impl Drop for Engine {
     fn drop(&mut self) {
+        self.token_keep.store(true, Ordering::Relaxed);
         let pid = self.child.id();
         close_job(self.job.take());
         let _ = self.child.kill();
@@ -1187,6 +1204,48 @@ impl Drop for TurnEnd {
     fn drop(&mut self) {
         self.0.store(now_millis(), Ordering::Relaxed);
     }
+}
+
+/// Keeps a live engine's token record from expiring. The raw token is fixed in
+/// the engine environment at start, so the platform extends the record while it
+/// owns the engine; a machine that was suspended refreshes right after resume
+/// instead of waiting for the next cycle. An unknown or revoked record stops
+/// the keeper: revocation must keep failing closed.
+fn spawn_token_keeper(home: PathBuf, token_id: String, stop: Arc<AtomicBool>) {
+    std::thread::spawn(move || {
+        let step = Duration::from_secs(15);
+        let cycle = Duration::from_secs(TOKEN_KEEP_REFRESH_SECS);
+        // A failed refresh is retried soon: with a 12 h token lifetime, waiting a
+        // full cycle would let the record reach expiry.
+        let retry = Duration::from_secs(60);
+        let mut next = Instant::now() + cycle;
+        loop {
+            if stop.load(Ordering::Relaxed) {
+                return;
+            }
+            let before = Instant::now();
+            std::thread::sleep(step);
+            // Sleep timers do not advance while the machine is suspended, so a
+            // long step means we just resumed: refresh now, not hours later.
+            if before.elapsed() > step * 5 {
+                next = Instant::now();
+            }
+            if Instant::now() < next {
+                continue;
+            }
+            if stop.load(Ordering::Relaxed) {
+                return;
+            }
+            match crate::identity::refresh(&home, &token_id, crate::identity::DEFAULT_TTL_SECS) {
+                Ok(Some(_)) => next = Instant::now() + cycle,
+                Ok(None) => return,
+                Err(e) => {
+                    eprintln!("token keep refresh failed: {e}");
+                    next = Instant::now() + retry;
+                }
+            }
+        }
+    });
 }
 
 fn now_millis() -> u64 {
@@ -2284,8 +2343,12 @@ impl Engine {
         let memory_enabled = cfg.memory_apps.iter().any(|id| id == &app.app_id);
         let tools_enabled =
             !proxy::gateway_tool_names(&app, &package_dir, memory_enabled).is_empty();
-        let last_turn = Arc::new(AtomicU64::new(0));
+        // Start the idle clock now, not at the first turn: an engine can sit
+        // open for hours before its first message and its MCP transport can
+        // die during that time without the client noticing.
+        let last_turn = Arc::new(AtomicU64::new(now_millis()));
         let markup_retry = Arc::new(AtomicBool::new(false));
+        let token_keep = Arc::new(AtomicBool::new(false));
         engine_envs.push(("ECO_AGENT_TOKEN".to_string(), token.token.clone()));
         engine_envs.push(("ECO_AGENT_USER".to_string(), user.clone()));
 
@@ -2404,7 +2467,7 @@ impl Engine {
             .child
             .take()
             .ok_or_else(|| Error::Msg("engine child disappeared during startup".to_string()))?;
-        Ok(Self {
+        let engine = Self {
             child,
             job: child_guard.job.take(),
             base,
@@ -2422,9 +2485,12 @@ impl Engine {
             tools_enabled,
             last_turn,
             markup_retry,
+            token_keep: token_keep.clone(),
             artifact_dir,
             pid_file,
-        })
+        };
+        spawn_token_keeper(home.to_path_buf(), token.token_id.clone(), token_keep);
+        Ok(engine)
     }
 
     pub fn info(&self) -> ChatInfo {
@@ -2677,7 +2743,25 @@ impl ChatSession {
             // A dropped tool connection leaves the model without native tools,
             // so it writes the call as text. Reconnect before the first attempt
             // (and verify on every retry) instead of asking for a restart.
-            self.ensure_tools(attempt == 1)?;
+            if let Err(e) = self.ensure_tools(attempt == 1) {
+                // No model request was made yet, so retrying cannot duplicate
+                // side effects. Keep trying instead of ending the turn and
+                // asking the user to restart anything.
+                let reason = e.to_string();
+                let Some(delay_ms) = policy.delays_ms.get((attempt - 1) as usize) else {
+                    return Err(Error::Msg(reason));
+                };
+                let delay_ms = (*delay_ms).max(1);
+                on_retry(&RetryNotice {
+                    attempt: attempt + 1,
+                    max_attempts,
+                    delay_ms,
+                    message: reason.chars().take(300).collect(),
+                });
+                std::thread::sleep(Duration::from_millis(delay_ms));
+                attempt += 1;
+                continue;
+            }
             self.begin_turn();
             let started = Instant::now();
             let request_id = identity::new_request_id();
@@ -2857,47 +2941,103 @@ impl ChatSession {
             return Ok(());
         }
 
-        // Re-initializing the stdio server also re-runs `tools/list`, so the
-        // engine sees the tool set again. The call is idempotent.
-        let connect = health_agent();
-        let _ = http(
-            &connect,
-            &self.base,
-            &self.auth,
-            "POST",
-            &format!("/mcp/{}/connect", proxy::SERVER_NAME),
-            None,
-        );
-        let mut last = server;
-        for _ in 0..10 {
-            last = self.tool_server(&connect)?;
-            if status(&last) == "connected" {
-                crate::commands::audit(
-                    &self.home,
-                    &self.app_id,
-                    json!({
-                        "ts": crate::artifacts::now_secs(),
-                        "app_id": self.app_id,
-                        "app_version": self.app_version,
-                        "source": "platform",
-                        "action": "tool_reconnect",
-                        "token_id": self.token_id,
-                        "session": self.session_id,
-                        "previous": before,
-                        "idle_secs": self.idle_secs()
-                    }),
-                );
-                return Ok(());
-            }
-            std::thread::sleep(Duration::from_millis(300));
+        // A fresh gateway validates the token from the engine environment, which
+        // cannot be replaced. Keep that token's record alive before spawning it:
+        // an expired record is the one thing that makes a respawn fail for good.
+        if let Err(e) =
+            crate::identity::refresh(&self.home, &self.token_id, crate::identity::DEFAULT_TTL_SECS)
+        {
+            eprintln!("token refresh before tool reconnect failed: {e}");
         }
-        let detail = last
-            .get("error")
-            .and_then(Value::as_str)
-            .unwrap_or("no error detail");
-        Err(Error::Msg(format!(
-            "tool gateway did not reconnect ({before}: {detail}); close and reopen the chat to retry"
-        )))
+        let mut last_status = before.clone();
+        let mut detail = String::new();
+        for round in 0..MCP_RECONNECT_ROUNDS {
+            if round > 0 {
+                std::thread::sleep(Duration::from_millis(MCP_RECONNECT_BACKOFF_MS));
+            }
+            let connect = health_agent();
+            // A client that already failed keeps its closed transport; drop it
+            // so `connect` builds a fresh one instead of reporting the old error.
+            if last_status != "connected" {
+                let _ = http(
+                    &connect,
+                    &self.base,
+                    &self.auth,
+                    "POST",
+                    &format!("/mcp/{}/disconnect", proxy::SERVER_NAME),
+                    None,
+                );
+            }
+            // Re-initializing the stdio server also re-runs `tools/list`, so the
+            // engine sees the tool set again. The call is idempotent.
+            let _ = http(
+                &connect,
+                &self.base,
+                &self.auth,
+                "POST",
+                &format!("/mcp/{}/connect", proxy::SERVER_NAME),
+                None,
+            );
+            for _ in 0..MCP_RECONNECT_POLLS {
+                std::thread::sleep(Duration::from_millis(MCP_RECONNECT_POLL_MS));
+                match self.tool_server(&connect) {
+                    Ok(value) => {
+                        last_status = status(&value);
+                        detail = value
+                            .get("error")
+                            .and_then(Value::as_str)
+                            .unwrap_or("no error detail")
+                            .to_string();
+                    }
+                    Err(e) => {
+                        last_status = "unreachable".to_string();
+                        detail = e.to_string();
+                    }
+                }
+                if last_status == "connected" {
+                    crate::commands::audit(
+                        &self.home,
+                        &self.app_id,
+                        json!({
+                            "ts": crate::artifacts::now_secs(),
+                            "app_id": self.app_id,
+                            "app_version": self.app_version,
+                            "source": "platform",
+                            "action": "tool_reconnect",
+                            "token_id": self.token_id,
+                            "session": self.session_id,
+                            "previous": before,
+                            "idle_secs": self.idle_secs()
+                        }),
+                    );
+                    return Ok(());
+                }
+            }
+        }
+        if detail.is_empty() {
+            detail = "no error detail".to_string();
+        }
+        let reason = format!(
+            "tools did not reconnect after the pause ({last_status}: {detail}); the message was not sent, send it again"
+        );
+        crate::commands::audit(
+            &self.home,
+            &self.app_id,
+            json!({
+                "ts": crate::artifacts::now_secs(),
+                "app_id": self.app_id,
+                "app_version": self.app_version,
+                "source": "platform",
+                "action": "tool_reconnect_failed",
+                "token_id": self.token_id,
+                "session": self.session_id,
+                "previous": before,
+                "status": last_status,
+                "error": detail,
+                "idle_secs": self.idle_secs()
+            }),
+        );
+        Err(Error::Msg(reason))
     }
 
     fn tool_server(&self, agent: &ureq::Agent) -> Result<Value> {
@@ -4925,6 +5065,76 @@ mod tests {
         assert_eq!(notices.len(), 2);
         assert_eq!(notices[0].attempt, 2);
         assert_eq!(notices[0].max_attempts, 3);
+    }
+
+    #[test]
+    fn idle_reconnect_drops_a_failed_client_and_restores_tools() {
+        use std::io::Write as _;
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::Arc;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let closed = Arc::new(AtomicBool::new(true));
+        let connects = Arc::new(AtomicUsize::new(0));
+        let disconnects = Arc::new(AtomicUsize::new(0));
+        let messages = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let closed_flag = closed.clone();
+        let connect_calls = connects.clone();
+        let disconnect_calls = disconnects.clone();
+        let message_calls = messages.clone();
+        let stop_thread = stop.clone();
+        let server = std::thread::spawn(move || {
+            while !stop_thread.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut socket, _)) => {
+                        let _ = socket.set_nonblocking(false);
+                        let Some((method, path)) = read_request(&mut socket) else {
+                            continue;
+                        };
+                        let response = if method == "GET" && path == "/mcp" {
+                            let status = if closed_flag.load(Ordering::Relaxed) {
+                                json!({ "platform": { "status": "failed", "error": "MCP error -32000: Connection closed" } })
+                            } else {
+                                json!({ "platform": { "status": "connected" } })
+                            };
+                            http_response("200 OK", &status.to_string())
+                        } else if method == "POST" && path == "/mcp/platform/disconnect" {
+                            disconnect_calls.fetch_add(1, Ordering::Relaxed);
+                            http_response("200 OK", "{}")
+                        } else if method == "POST" && path == "/mcp/platform/connect" {
+                            connect_calls.fetch_add(1, Ordering::Relaxed);
+                            closed_flag.store(false, Ordering::Relaxed);
+                            http_response("200 OK", "{}")
+                        } else if method == "POST" && path == "/session/ses_test/message" {
+                            message_calls.fetch_add(1, Ordering::Relaxed);
+                            http_response("200 OK", "{\"info\":{\"role\":\"assistant\"}}")
+                        } else {
+                            http_response("404 Not Found", "{}")
+                        };
+                        let _ = socket.write_all(response.as_bytes());
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let mut session = test_session(port, test_home("idle-reconnect"));
+        session.tools_enabled = true;
+        session.last_turn = Arc::new(AtomicU64::new(now_millis().saturating_sub(3_600_000)));
+        let result = session.prompt_with_retry("hi", None, &[], |_| {});
+        stop.store(true, Ordering::Relaxed);
+        let _ = server.join();
+
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(disconnects.load(Ordering::Relaxed), 1, "a failed client must be dropped first");
+        assert_eq!(connects.load(Ordering::Relaxed), 1);
+        assert_eq!(messages.load(Ordering::Relaxed), 1, "the turn must run after the reconnect");
     }
 
     #[test]

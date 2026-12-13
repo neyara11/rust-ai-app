@@ -316,39 +316,83 @@ pub fn validate(home: &Path, raw: &str) -> Result<TokenRecord> {
     Ok(record)
 }
 
-/// Renews an expired but otherwise valid token. Expiry alone must not brick a
-/// long-running engine (the token is issued once at engine start); a revoked
-/// token or app still fails closed. Returns `None` while the token is valid.
-pub fn renew_if_expired(home: &Path, raw: &str) -> Result<Option<IssuedToken>> {
+/// Extends the lifetime of a matching unrevoked token record. An engine token
+/// is handed to a long-running process through its environment, so it cannot be
+/// replaced without restarting that process; the platform keeps the record
+/// alive while the engine runs, no matter how long the chat idles. Revoked
+/// records stay dead, and revocation remains the control that stops a live
+/// token. Returns the resulting expiry, or `None` when no record matches or it
+/// is revoked.
+fn extend(
+    home: &Path,
+    ttl_secs: u64,
+    matches: impl Fn(&TokenRecord) -> bool,
+) -> Result<Option<u64>> {
+    let ttl = ttl_secs.max(60);
+    let now = now_secs();
+    let _lock = StoreLock::acquire(home)?;
+    let mut store = load(home)?;
+    let Some(index) = store.tokens.iter().position(matches) else {
+        return Ok(None);
+    };
+    let (app_id, app_version, previous) = {
+        let record = &store.tokens[index];
+        if record.revoked_at.is_some() || store.revoked_apps.contains_key(&record.app_id) {
+            return Ok(None);
+        }
+        (
+            record.app_id.clone(),
+            record.app_version.clone(),
+            record.expires_at,
+        )
+    };
+    let expires_at = now.saturating_add(ttl);
+    if expires_at <= previous {
+        return Ok(Some(previous));
+    }
+    store.tokens[index].expires_at = expires_at;
+    save(home, &store)?;
+    audit(
+        home,
+        &app_id,
+        serde_json::json!({
+            "ts": now,
+            "app_id": app_id,
+            "app_version": app_version,
+            "source": "platform",
+            "action": "token_refresh",
+            "token_id": store.tokens[index].token_id,
+            "previous_expires_at": previous,
+            "expires_at": expires_at
+        }),
+    );
+    Ok(Some(expires_at))
+}
+
+/// Extends the record behind a token id. Used by the platform while it owns a
+/// running engine, whose fixed environment token must stay valid.
+pub fn refresh(home: &Path, token_id: &str, ttl_secs: u64) -> Result<Option<u64>> {
+    let token_id = token_id.trim();
+    if token_id.is_empty() {
+        return msg("token id is required");
+    }
+    let token_id = token_id.to_string();
+    extend(home, ttl_secs, move |record| {
+        record.token_id == token_id
+    })
+}
+
+/// Extends the record behind a raw token without minting a replacement, so a
+/// process that already holds the raw token keeps one identity and one audit
+/// trail across a reconnect. Returns `None` when the token is unknown or
+/// revoked.
+pub fn extend_raw(home: &Path, raw: &str, ttl_secs: u64) -> Result<Option<u64>> {
     let raw = raw.trim();
     if raw.is_empty() {
         return msg("agent token is empty");
     }
     let hash = hash_token(raw);
-    let now = now_secs();
-    let store = load(home)?;
-    let record = store
-        .tokens
-        .iter()
-        .find(|record| record.token_sha256 == hash)
-        .ok_or_else(|| Error::Msg("agent token is not recognized".to_string()))?;
-    if store.revoked_apps.contains_key(&record.app_id) {
-        return msg(format!("app {} is revoked", record.app_id));
-    }
-    if record.revoked_at.is_some() {
-        return msg(format!("agent token {} is revoked", record.token_id));
-    }
-    if record.expires_at > now {
-        return Ok(None);
-    }
-    issue(
-        home,
-        &record.app_id,
-        &record.app_version,
-        DEFAULT_TTL_SECS,
-        "renewal",
-    )
-    .map(Some)
+    extend(home, ttl_secs, move |record| record.token_sha256 == hash)
 }
 
 /// Revokes one specific token. Returns the records that changed; an unknown or
@@ -676,8 +720,8 @@ mod tests {
     }
 
     #[test]
-    fn expired_but_unrevoked_token_is_renewed() {
-        let home = temp("renew");
+    fn expired_token_is_extended_without_minting_a_new_identity() {
+        let home = temp("extend");
         let issued = issue(&home, "demo", "0.1.0", 120, "test").unwrap();
         let mut store = load(&home).unwrap();
         for record in &mut store.tokens {
@@ -688,15 +732,44 @@ mod tests {
         save(&home, &store).unwrap();
         assert!(validate(&home, &issued.token).is_err());
 
-        let renewed = renew_if_expired(&home, &issued.token)
+        let expires_at = extend_raw(&home, &issued.token, 600)
             .unwrap()
-            .expect("expired token must be renewed");
-        assert_ne!(renewed.token, issued.token);
-        validate(&home, &renewed.token).unwrap();
+            .expect("expired token must be extended");
+        assert!(expires_at > now_secs());
+        validate(&home, &issued.token).unwrap();
+        // No extra record: the same raw token keeps one identity.
+        assert_eq!(load(&home).unwrap().tokens.len(), 1);
 
-        // Revocation is not bypassed by renewal.
-        revoke_token(&home, &renewed.token_id).unwrap();
-        assert!(renew_if_expired(&home, &renewed.token).is_err());
+        // Revocation is not bypassed by extension.
+        revoke_token(&home, &issued.token_id).unwrap();
+        assert!(extend_raw(&home, &issued.token, 600).unwrap().is_none());
+        assert!(validate(&home, &issued.token).is_err());
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn refresh_extends_a_live_token_but_not_a_revoked_one() {
+        let home = temp("refresh");
+        let issued = issue(&home, "demo", "0.1.0", 120, "test").unwrap();
+        let before = load(&home)
+            .unwrap()
+            .tokens
+            .into_iter()
+            .find(|record| record.token_id == issued.token_id)
+            .unwrap()
+            .expires_at;
+
+        let extended = refresh(&home, &issued.token_id, 600)
+            .unwrap()
+            .expect("live token must be extended");
+        assert!(extended > before);
+        validate(&home, &issued.token).unwrap();
+        assert!(refresh(&home, "tok_missing", 600).unwrap().is_none());
+
+        // Revocation must keep failing closed: the keeper cannot resurrect it.
+        revoke_token(&home, &issued.token_id).unwrap();
+        assert!(refresh(&home, &issued.token_id, 600).unwrap().is_none());
+        assert!(validate(&home, &issued.token).is_err());
         let _ = fs::remove_dir_all(home);
     }
 
