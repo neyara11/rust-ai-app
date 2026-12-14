@@ -3199,15 +3199,15 @@ impl ChatSession {
                 if stop.load(Ordering::Relaxed) {
                     break;
                 }
-                // The read timeout also fires during a legitimately silent tool.
-                // Re-open the stream (resuming by SSE id when supported) instead
-                // of ending live updates for the rest of the turn.
-                if reconnect_attempts >= 10 {
-                    return Err(Error::Msg(
-                        "event stream was lost and did not resume".to_string(),
-                    ));
+                // The read timeout also fires during a legitimately silent model
+                // step or tool. Keep re-attaching for as long as the turn runs
+                // instead of ending live updates after ten tries: a slow model
+                // would otherwise leave the UI frozen at the timer until the
+                // turn POST finally returned.
+                reconnect_attempts = reconnect_attempts.saturating_add(1);
+                if reconnect_attempts % 10 == 0 {
+                    eprintln!("event stream is silent, reconnecting (attempt {reconnect_attempts})");
                 }
-                reconnect_attempts += 1;
                 let wait = Duration::from_millis(250 * reconnect_attempts as u64).min(Duration::from_secs(3));
                 let until = Instant::now() + wait;
                 while Instant::now() < until && !stop.load(Ordering::Relaxed) {
@@ -3378,15 +3378,25 @@ impl ChatSession {
         }
     }
 
-    /// Interrupts the current turn, if any.
+    /// Interrupts the current turn, if any. Uses a short-timeout agent: the stop
+    /// button must return promptly even when the engine is wedged, and the
+    /// caller then decides whether the engine is still usable.
     pub fn abort(&self) -> Result<()> {
-        let agent = agent();
+        self.abort_session(&self.session_id)
+    }
+
+    /// Interrupts a concrete session. The engine's selected session can move
+    /// when the user switches chats while a background turn is still running,
+    /// so the stop button aborts the sessions recorded as busy, not just the
+    /// currently selected one.
+    pub fn abort_session(&self, session_id: &str) -> Result<()> {
+        let agent = health_agent();
         http(
             &agent,
             &self.base,
             &self.auth,
             "POST",
-            &format!("/session/{}/abort", self.session_id),
+            &format!("/session/{session_id}/abort"),
             Some(&json!({})),
         )?;
         Ok(())

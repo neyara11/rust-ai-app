@@ -174,6 +174,7 @@ pub fn run() {
             commands::chat_reset,
             commands::chat_stop,
             commands::chat_permission,
+            commands::chat_pending_permissions,
             commands::permission_grants,
             commands::permission_revoke_grant,
         ])

@@ -121,6 +121,29 @@ fn audit_permission(
     );
 }
 
+fn audit_chat_abort_failure(
+    state: &AppState,
+    app_id: &str,
+    app_version: &str,
+    session_id: &str,
+    problem: &str,
+) {
+    audit(
+        &state.home,
+        app_id,
+        serde_json::json!({
+            "ts": artifacts::now_secs(),
+            "app_id": app_id,
+            "app_version": app_version,
+            "source": "platform",
+            "action": "chat_abort",
+            "session": session_id,
+            "ok": false,
+            "problem": problem
+        }),
+    );
+}
+
 fn emit_permission_resolved(app: &tauri::AppHandle, pending: &PendingPermission) {
     let _ = app.emit(
         "chat://permission_resolved",
@@ -130,6 +153,54 @@ fn emit_permission_resolved(app: &tauri::AppHandle, pending: &PendingPermission)
             "permission_id": pending.id
         }),
     );
+}
+
+fn clear_busy_for_app(app: &tauri::AppHandle, app_id: &str) {
+    let state = app.state::<AppState>();
+    let removed: Vec<(String, u64)> = match state.busy.lock() {
+        Ok(mut busy) => {
+            let prefix = format!("{app_id}:");
+            let keys: Vec<String> = busy
+                .keys()
+                .filter(|key| key.starts_with(&prefix))
+                .cloned()
+                .collect();
+            keys.into_iter()
+                .filter_map(|key| busy.remove(&key).map(|started| (key, started)))
+                .collect()
+        }
+        Err(_) => Vec::new(),
+    };
+    emit_busy_cleared(app, removed);
+}
+
+fn clear_all_busy(app: &tauri::AppHandle) {
+    let state = app.state::<AppState>();
+    let removed: Vec<(String, u64)> = match state.busy.lock() {
+        Ok(mut busy) => busy.drain().collect(),
+        Err(_) => Vec::new(),
+    };
+    emit_busy_cleared(app, removed);
+}
+
+/// Tells the UI that the given `app_id:session_id` turns are no longer running,
+/// with the turn start so a newer turn is never cleared by an old stop.
+fn emit_busy_cleared(app: &tauri::AppHandle, removed: Vec<(String, u64)>) {
+    for (key, started_at) in removed {
+        let (app_id, session_id) = key
+            .split_once(':')
+            .map(|(app, session)| (app.to_string(), session.to_string()))
+            .unwrap_or_default();
+        let _ = app.emit(
+            "chat://busy",
+            serde_json::json!({
+                "app_id": app_id,
+                "session": session_id,
+                "busy": false,
+                "started_at": started_at
+            }),
+        );
+    }
 }
 
 fn clear_pending_for_session(app: &tauri::AppHandle, app_id: &str, session_id: &str) {
@@ -226,6 +297,21 @@ fn handle_permission_event(
         }
         PermissionBusEvent::Asked(request) => {
             let pending = PendingPermission::enrich(request, ctx);
+            // A stopped turn can still emit a late ask from the event stream.
+            // With no active turn for this session nothing would ever answer it,
+            // so it must be rejected instead of leaving a card for a turn that
+            // no longer exists.
+            let active = state
+                .busy
+                .lock()
+                .map(|busy| {
+                    busy.contains_key(&format!("{}:{}", pending.app_id, pending.session_id))
+                })
+                .unwrap_or(false);
+            if !active {
+                audit_permission(app, &pending, "reject", "no_active_turn", None);
+                return PermissionVerdict::Reject;
+            }
             let info = ctx.info(&pending.action);
             let mode = permissions::mode_for_tool(&ctx.policy, &info);
             if mode == permissions::PermissionMode::Allow {
@@ -868,11 +954,16 @@ fn cancel_package_tool(home: &std::path::Path, app_id: &str) {
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub fn close_app(state: tauri::State<'_, AppState>, app_id: String) -> Result<()> {
+pub fn close_app(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    app_id: String,
+) -> Result<()> {
     cancel_package_tool(&state.home, &app_id);
     if let Ok(mut engines) = state.engines.lock() {
         engines.remove(&app_id);
     }
+    clear_busy_for_app(&app, &app_id);
     if let Ok(mut pending) = state.pending_permissions.lock() {
         pending.retain(|_, item| item.app_id != app_id);
     }
@@ -883,7 +974,7 @@ pub fn close_app(state: tauri::State<'_, AppState>, app_id: String) -> Result<()
 /// Closing the workspace returns to the catalog, so every app engine is
 /// stopped. Switching between apps keeps engines alive instead.
 #[tauri::command(rename_all = "snake_case")]
-pub fn close_all_apps(state: tauri::State<'_, AppState>) -> Result<()> {
+pub fn close_all_apps(app: tauri::AppHandle, state: tauri::State<'_, AppState>) -> Result<()> {
     if let Ok(entries) = std::fs::read_dir(state.home.join("apps")) {
         for entry in entries.flatten() {
             if let Some(app_id) = entry.file_name().to_str() {
@@ -894,6 +985,7 @@ pub fn close_all_apps(state: tauri::State<'_, AppState>) -> Result<()> {
     if let Ok(mut engines) = state.engines.lock() {
         engines.clear();
     }
+    clear_all_busy(&app);
     if let Ok(mut pending) = state.pending_permissions.lock() {
         pending.clear();
     }
@@ -2111,7 +2203,8 @@ pub fn chat_send(
                     serde_json::json!({
                         "app_id": stream_app_id,
                         "session": stream_id,
-                        "items": items
+                        "items": items,
+                        "started_at": turn_started_ms
                     }),
                 );
             },
@@ -2217,7 +2310,8 @@ pub fn chat_send(
                         "attempt": notice.attempt,
                         "max_attempts": notice.max_attempts,
                         "delay_ms": notice.delay_ms,
-                        "message": notice.message
+                        "message": notice.message,
+                        "started_at": turn_started_ms
                     }),
                 );
             });
@@ -2227,6 +2321,16 @@ pub fn chat_send(
             .as_ref()
             .map(|raw| crate::engine::completed_after(raw, turn_started_ms))
             .unwrap_or(false);
+        // The stop button removes the busy key at once. A worker that no longer
+        // owns its turn must not publish anything: a late update would replace
+        // the next turn's live state (and show an answer the user already
+        // stopped), and a late busy=false would clear that next turn's timer.
+        let still_owned = app
+            .state::<AppState>()
+            .busy
+            .lock()
+            .map(|busy| busy.get(&busy_key).copied() == Some(turn_started_ms))
+            .unwrap_or(false);
         let publish = |raw: &serde_json::Value| {
             let items = crate::engine::parse_history(raw);
             let _ = app.emit(
@@ -2234,60 +2338,67 @@ pub fn chat_send(
                 serde_json::json!({
                     "app_id": app_id,
                     "session": session.session_id,
-                    "items": items
+                    "items": items,
+                    "started_at": turn_started_ms
                 }),
             );
         };
-        match result {
-            Ok(()) => {
-                if let Some(raw) = &history {
-                    publish(raw);
+        if still_owned {
+            match result {
+                Ok(()) => {
+                    if let Some(raw) = &history {
+                        publish(raw);
+                    }
+                }
+                // A lost response does not mean a lost turn: if the engine already
+                // completed the message, this is a success, not an interruption.
+                Err(_) if finished => {
+                    if let Some(raw) = &history {
+                        publish(raw);
+                    }
+                }
+                Err(e) => {
+                    let _ = app.emit(
+                        "chat://error",
+                        serde_json::json!({
+                            "app_id": app_id,
+                            "session": session.session_id,
+                            "message": e.to_string(),
+                            "interrupted": true,
+                            "started_at": turn_started_ms
+                        }),
+                    );
                 }
             }
-            // A lost response does not mean a lost turn: if the engine already
-            // completed the message, this is a success, not an interruption.
-            Err(_) if finished => {
-                if let Some(raw) = &history {
-                    publish(raw);
+            clear_pending_for_session(&app, &app_id, &session.session_id);
+            if let Ok(mut busy) = app.state::<AppState>().busy.lock() {
+                if busy.get(&busy_key).copied() == Some(turn_started_ms) {
+                    busy.remove(&busy_key);
                 }
             }
-            Err(e) => {
-                let _ = app.emit(
-                    "chat://error",
-                    serde_json::json!({
-                        "app_id": app_id,
-                        "session": session.session_id,
-                        "message": e.to_string(),
-                        "interrupted": true
-                    }),
-                );
+            // A memory toggle during an active turn is applied here, when the
+            // engine is idle again.
+            let restart = app
+                .state::<AppState>()
+                .pending_restart
+                .lock()
+                .map(|mut pending| pending.remove(&app_id))
+                .unwrap_or(false);
+            if restart {
+                if let Ok(mut engines) = app.state::<AppState>().engines.lock() {
+                    engines.remove(&app_id);
+                }
             }
+            let _ = app.emit(
+                "chat://busy",
+                serde_json::json!({
+                    "app_id": app_id,
+                    "session": session.session_id,
+                    "busy": false,
+                    "started_at": turn_started_ms
+                }),
+            );
         }
-        clear_pending_for_session(&app, &app_id, &session.session_id);
-        if let Ok(mut busy) = app.state::<AppState>().busy.lock() {
-            busy.remove(&busy_key);
-        }
-        // A memory toggle during an active turn is applied here, when the
-        // engine is idle again.
-        let restart = app
-            .state::<AppState>()
-            .pending_restart
-            .lock()
-            .map(|mut pending| pending.remove(&app_id))
-            .unwrap_or(false);
-        if restart {
-            if let Ok(mut engines) = app.state::<AppState>().engines.lock() {
-                engines.remove(&app_id);
-            }
-        }
-        let _ = app.emit(
-            "chat://busy",
-            serde_json::json!({
-                "app_id": app_id,
-                "session": session.session_id,
-                "busy": false
-            }),
-        );
     });
 
     Ok(())
@@ -2489,31 +2600,131 @@ pub fn chat_status(
         started_at,
     })
 }
+/// Pending approval asks for one chat. The UI is event-driven, so a missed or
+/// overwritten event would leave the turn waiting with only the timer until the
+/// ask times out. The permission card can always be rebuilt from here.
 #[tauri::command(rename_all = "snake_case")]
-pub fn chat_abort(
-    app: tauri::AppHandle,
+pub fn chat_pending_permissions(
     state: tauri::State<'_, AppState>,
     app_id: String,
-) -> Result<()> {
-    // A package tool runs in the proxy process, not under the engine request:
-    // aborting the turn alone leaves the converter running. Kill its tree first.
-    cancel_package_tool(&state.home, &app_id);
-    {
-        let engines = engines_lock(&state)?;
-        let engine = engines
-            .get(&app_id)
-            .ok_or_else(|| Error::Msg("chat is not open for this app".to_string()))?;
-        engine.snapshot().abort()?;
-    }
-    // The worker thread releases the busy key only when the turn POST returns.
-    // An abort must release it immediately: otherwise a stalled request leaves
-    // the chat permanently "already working" and the next send is rejected.
-    if let Ok(mut busy) = state.busy.lock() {
-        let prefix = format!("{app_id}:");
-        busy.retain(|key, _| !key.starts_with(&prefix));
-    }
-    clear_pending_for_app(&app, &app_id);
-    Ok(())
+    session_id: String,
+) -> Vec<PendingPermission> {
+    let mut items: Vec<PendingPermission> = state
+        .pending_permissions
+        .lock()
+        .map(|map| {
+            map.values()
+                .filter(|item| item.app_id == app_id && item.session_id == session_id)
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    items.sort_by_key(|item| item.created);
+    items
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn chat_abort(app: tauri::AppHandle, app_id: String) -> Result<()> {
+    tauri::async_runtime::spawn_blocking(move || -> Result<()> {
+        let state = app.state::<AppState>();
+        // A package tool runs in the proxy process, not under the engine request:
+        // aborting the turn alone leaves the converter running. Kill its tree first.
+        cancel_package_tool(&state.home, &app_id);
+        // Sessions with a running turn. Collected before the abort call: the
+        // platform keys turns by session, and the engine may have moved its
+        // selected session when the user switched chats.
+        let busy_sessions: Vec<(String, u64)> = state
+            .busy
+            .lock()
+            .map(|busy| {
+                let prefix = format!("{app_id}:");
+                busy.iter()
+                    .filter(|(key, _)| key.starts_with(&prefix))
+                    .map(|(key, started)| (key.clone(), *started))
+                    .collect()
+            })
+            .unwrap_or_default();
+        // Snapshot the session and release the engine map before the HTTP call.
+        // Holding the map while the engine is wedged blocked every other chat for
+        // the whole abort timeout.
+        let session = match engines_lock(&state) {
+            Ok(engines) => engines.get(&app_id).map(|engine| engine.snapshot()),
+            Err(_) => None,
+        };
+        let mut abort_failed = false;
+        if let Some(session) = session.as_ref() {
+            if busy_sessions.is_empty() {
+                // No recorded turn (for example a stale UI): abort the selected
+                // session anyway, which is what the button used to do.
+                if let Err(e) = session.abort() {
+                    abort_failed = true;
+                    audit_chat_abort_failure(
+                        &state,
+                        &app_id,
+                        &session.app_version,
+                        &session.session_id,
+                        &e.to_string(),
+                    );
+                }
+            } else {
+                for (key, _) in &busy_sessions {
+                    let session_id = key.split_once(':').map(|(_, id)| id).unwrap_or_default();
+                    if let Err(e) = session.abort_session(session_id) {
+                        abort_failed = true;
+                        audit_chat_abort_failure(
+                            &state,
+                            &app_id,
+                            &session.app_version,
+                            session_id,
+                            &e.to_string(),
+                        );
+                    }
+                }
+            }
+            // A wedged engine keeps a turn the user already stopped. Drop it so
+            // the next open starts a fresh sidecar; sessions stay on disk.
+            if abort_failed && !session.healthy() {
+                if let Ok(mut engines) = engines_lock(&state) {
+                    let same_engine = engines
+                        .get(&app_id)
+                        .map(|engine| engine.token_id == session.token_id)
+                        .unwrap_or(false);
+                    if same_engine {
+                        engines.remove(&app_id);
+                    }
+                }
+            }
+        }
+        // The worker thread releases the busy key only when the turn POST
+        // returns, which may never happen for a stalled engine. Stopping must
+        // release it now and tell the UI, so the timer stops immediately.
+        for (key, started_at) in busy_sessions {
+            if let Ok(mut busy) = state.busy.lock() {
+                if busy.get(&key).copied() != Some(started_at) {
+                    // A newer turn already owns this key; leave it alone.
+                    continue;
+                }
+                busy.remove(&key);
+            }
+            let session_id = key
+                .split_once(':')
+                .map(|(_, session)| session.to_string())
+                .unwrap_or_default();
+            let _ = app.emit(
+                "chat://busy",
+                serde_json::json!({
+                    "app_id": app_id.clone(),
+                    "session": session_id,
+                    "busy": false,
+                    "started_at": started_at
+                }),
+            );
+        }
+        clear_pending_for_app(&app, &app_id);
+        Ok(())
+    })
+    .await
+    .map_err(|e| Error::Msg(format!("chat abort task failed: {e}")))?
 }
 #[tauri::command(rename_all = "snake_case")]
 pub fn chat_image(
@@ -2747,6 +2958,7 @@ pub async fn chat_stop(app: tauri::AppHandle, app_id: String) -> Result<()> {
         let mut engines = engines_lock(&state)?;
         engines.remove(&app_id);
         drop(engines);
+        clear_busy_for_app(&app, &app_id);
         clear_session_grants(&state, &app_id, None);
         clear_pending_for_app(&app, &app_id);
         Ok(())

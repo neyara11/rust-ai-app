@@ -402,6 +402,8 @@ const browserMock = (() => {
         };
       case "chat_status":
         return { busy: false, started_at: null };
+      case "chat_pending_permissions":
+        return [];
       case "chat_select":
         activeSession[args.app_id] = args.session_id;
         return { model: config.llm_model, session: args.session_id };
@@ -460,6 +462,8 @@ const ctx = {
   config: null,
   attachments: [],
   pendingPermissions: [],
+  resolvedPermissionIds: new Set(),
+  turnStartedAt: null,
   chatStart: null,
   reasoning: "",
   compacting: false,
@@ -2705,9 +2709,59 @@ function chatError(message) {
 
 let busyTimer = null;
 let busyStart = 0;
+let pendingPoll = null;
+
+/// Rebuilds the approval card from the backend while a turn is running. The
+/// card used to exist only as a live event, so one lost or overwritten event
+/// left the turn waiting with nothing but the timer until the ask timed out.
+function startPendingPoll() {
+  if (pendingPoll) return;
+  pendingPoll = setInterval(() => {
+    guard(refreshPendingPermissions);
+  }, 5000);
+}
+
+function stopPendingPoll() {
+  if (pendingPoll) clearInterval(pendingPoll);
+  pendingPoll = null;
+}
+
+async function refreshPendingPermissions() {
+  if (!ctx.appId || !ctx.chatId) return;
+  const appId = ctx.appId;
+  const chatId = ctx.chatId;
+  let items = [];
+  try {
+    items = await invoke("chat_pending_permissions", {
+      app_id: appId,
+      session_id: chatId,
+    });
+  } catch (_) {
+    return;
+  }
+  if (ctx.appId !== appId || ctx.chatId !== chatId) return;
+  const server = (Array.isArray(items) ? items : []).filter(
+    (item) => item && item.id && !ctx.resolvedPermissionIds.has(item.id),
+  );
+  // Server state is authoritative for this chat; asks resolved in this window
+  // are filtered above so an in-flight fetch cannot resurrect a card.
+  ctx.pendingPermissions = [
+    ...(ctx.pendingPermissions || []).filter(
+      (item) => !(item.app_id === appId && item.session_id === chatId),
+    ),
+    ...server,
+  ];
+  if (ctx.resolvedPermissionIds.size > 200) ctx.resolvedPermissionIds.clear();
+  renderPermissionPrompt();
+}
 
 function setBusy(on, startedAt) {
   ctx.busy = Boolean(on);
+  const started = Number(startedAt);
+  // Null means "backend start not known yet": the backend busy event will set
+  // the exact turn stamp, and an untagged event is still applied.
+  ctx.turnStartedAt =
+    on && Number.isFinite(started) && started > 0 ? started : null;
   const stop = $("chat-stop");
   const send = $("chat-send");
   if (stop) {
@@ -2721,14 +2775,15 @@ function setBusy(on, startedAt) {
   if (on) {
     // Prefer the backend's turn start so the counter survives chat switches
     // and history reloads; fall back to "now" for locally started work.
-    const started = Number(startedAt);
-    busyStart = Number.isFinite(started) && started > 0 ? started : Date.now();
+    busyStart = ctx.turnStartedAt || Date.now();
     clearInterval(busyTimer);
     renderThinking();
     busyTimer = setInterval(renderThinking, 1000);
+    startPendingPoll();
   } else {
     clearInterval(busyTimer);
     busyTimer = null;
+    stopPendingPoll();
     renderThinking();
   }
   const compact = $("chat-compact");
@@ -2790,6 +2845,10 @@ async function syncBusy() {
   try {
     const status = await invoke("chat_status", { app_id: ctx.appId, session_id: ctx.chatId });
     setBusy(Boolean(status.busy), status.started_at);
+    // Returning to a chat with a background turn must resume live updates:
+    // loadHistory stops accepting the stream, and without this the chat would
+    // show only the timer until the turn finally completed.
+    if (status.busy) ctx.acceptStream = true;
   } catch (e) {
     setBusy(false);
   }
@@ -3283,6 +3342,7 @@ async function loadHistory() {
   if (ctx.appId && ctx.chatId) clearChatUnread(ctx.appId, ctx.chatId);
   renderChat(items);
   await syncBusy();
+  await refreshPendingPermissions();
 }
 
 async function ensureChat() {
@@ -4076,10 +4136,32 @@ async function retryLastTurn() {
   await dispatchTurn(text, attachments.slice(0, MAX_ATTACHMENTS), ctx.reasoning || null);
 }
 
+/// Keeps the part of a turn the user already saw. Stopping or failing must not
+/// erase streamed thoughts and tool steps.
+function commitStreamedItems() {
+  if ((ctx.streamingItems || []).length) {
+    ctx.chatItems = [...(ctx.chatItems || []), ...ctx.streamingItems];
+    renderChat(ctx.chatItems);
+  }
+  ctx.streamingItems = [];
+}
+
 async function stopChat() {
   await guard(async () => {
-    await invoke("chat_abort", { app_id: ctx.appId });
-    toast("Останавливаю текущий ход");
+    try {
+      await invoke("chat_abort", { app_id: ctx.appId });
+    } finally {
+      // The backend also clears busy and suppresses the aborted worker, but
+      // stopping must show an immediate result even if the engine is wedged.
+      commitStreamedItems();
+      ctx.acceptStream = false;
+      ctx.pendingPermissions = (ctx.pendingPermissions || []).filter(
+        (item) => item.session_id !== ctx.chatId,
+      );
+      renderPermissionPrompt();
+      setBusy(false);
+    }
+    toast("Текущий ход остановлен");
   });
 }
 
@@ -4167,6 +4249,7 @@ async function resolvePermission(decision) {
       permission_id: item.id,
       decision,
     });
+    ctx.resolvedPermissionIds.add(item.id);
     ctx.pendingPermissions = (ctx.pendingPermissions || []).filter(
       (entry) => entry.id !== item.id,
     );
@@ -4187,18 +4270,40 @@ function bindPermissionUi() {
 function bindChatEvents() {
   const listen = window.__TAURI__ && window.__TAURI__.event && window.__TAURI__.event.listen;
   if (!listen) return;
+  // A turn that was stopped or replaced still finishes in its worker thread.
+  // Events from it must not touch the next turn's state; the backend tags them
+  // with the turn start so they can be dropped here as well.
+  const forCurrentTurn = (payload) => {
+    if (!ctx.busy) return true;
+    const stamp = Number(payload.started_at);
+    if (!ctx.turnStartedAt || !Number.isFinite(stamp) || !stamp) return true;
+    return stamp === ctx.turnStartedAt;
+  };
   listen("chat://stream", (event) => {
     const payload = event.payload || {};
     if (payload.app_id !== ctx.appId) return;
     if (payload.session && payload.session !== ctx.chatId) return;
     if (!ctx.acceptStream) return;
+    if (!forCurrentTurn(payload)) return;
     ctx.streamingItems = payload.items || [];
-    renderChat([...(ctx.chatItems || []), ...ctx.streamingItems], true);
+    // The live snapshot covers the whole current turn. On a re-entered chat the
+    // history already holds that turn's earlier steps, so start from the last
+    // user message instead of appending and duplicating them.
+    const history = ctx.chatItems || [];
+    let base = history;
+    for (let i = history.length - 1; i >= 0; i -= 1) {
+      if (history[i].role === "user") {
+        base = history.slice(0, i + 1);
+        break;
+      }
+    }
+    renderChat([...base, ...ctx.streamingItems], true);
   });
   listen("chat://update", (event) => {
     const payload = event.payload || {};
     if (payload.app_id !== ctx.appId) return;
     if (payload.session && payload.session !== ctx.chatId) return;
+    if (!forCurrentTurn(payload)) return;
     ctx.acceptStream = false;
     ctx.streamingItems = [];
     ctx.chatItems = payload.items || [];
@@ -4212,6 +4317,18 @@ function bindChatEvents() {
     const payload = event.payload || {};
     if (payload.app_id !== ctx.appId) return;
     if (payload.session && payload.session !== ctx.chatId) return;
+    const stamp = Number(payload.started_at);
+    if (
+      !payload.busy &&
+      ctx.busy &&
+      ctx.turnStartedAt &&
+      Number.isFinite(stamp) &&
+      stamp &&
+      stamp !== ctx.turnStartedAt
+    ) {
+      // A stale stop from an earlier turn must not clear the running one.
+      return;
+    }
     setBusy(payload.busy, payload.started_at);
     if (!payload.busy) {
       ctx.acceptStream = false;
@@ -4233,6 +4350,8 @@ function bindChatEvents() {
   listen("chat://permission", (event) => {
     const payload = event.payload || {};
     if (!payload.id) return;
+    if (payload.app_id && payload.app_id !== ctx.appId) return;
+    if (ctx.resolvedPermissionIds.has(payload.id)) return;
     const list = ctx.pendingPermissions || [];
     const index = list.findIndex((item) => item.id === payload.id);
     // A repeated id is the broker refreshing the same card (the tool part
@@ -4246,6 +4365,7 @@ function bindChatEvents() {
   listen("chat://permission_resolved", (event) => {
     const payload = event.payload || {};
     if (payload.app_id && payload.app_id !== ctx.appId) return;
+    if (payload.permission_id) ctx.resolvedPermissionIds.add(payload.permission_id);
     ctx.pendingPermissions = (ctx.pendingPermissions || []).filter(
       (item) => item.id !== payload.permission_id,
     );
@@ -4255,16 +4375,13 @@ function bindChatEvents() {
     const payload = event.payload || {};
     if (payload.app_id !== ctx.appId) return;
     if (payload.session && payload.session !== ctx.chatId) return;
+    if (!forCurrentTurn(payload)) return;
     ctx.acceptStream = false;
     // Keep what the user already saw: thoughts and tool steps that streamed
     // before the failure are a real part of the turn (the engine persists
     // them, they reappear after a restart). Commit the last live snapshot
     // instead of discarding it.
-    if ((ctx.streamingItems || []).length) {
-      ctx.chatItems = [...(ctx.chatItems || []), ...ctx.streamingItems];
-      renderChat(ctx.chatItems);
-    }
-    ctx.streamingItems = [];
+    commitStreamedItems();
     ctx.pendingPermissions = (ctx.pendingPermissions || []).filter(
       (item) => item.session_id !== ctx.chatId,
     );
@@ -4280,6 +4397,7 @@ function bindChatEvents() {
     const payload = event.payload || {};
     if (payload.app_id !== ctx.appId) return;
     if (payload.session && payload.session !== ctx.chatId) return;
+    if (!forCurrentTurn(payload)) return;
     const seconds = Math.max(1, Math.round(Number(payload.delay_ms || 0) / 1000));
     toast(
       `Сбой шлюза/модели, повторяю ${payload.attempt}/${payload.max_attempts} через ${seconds} с…`,

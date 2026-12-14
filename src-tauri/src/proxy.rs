@@ -1452,27 +1452,16 @@ impl Proxy {
     /// Returns the MCP `tools/call` result object and the audit metadata.
     fn call(&mut self, name: &str, arguments: Value) -> Result<(Value, usize, bool)> {
         // Long-lived gateway: a token revoked or expired after start must not
-        // keep working. Expiry is extendable in place (the engine's fixed raw
-        // token cannot be replaced without a restart); revocation is not.
-        if let Err(e) = crate::identity::extend_raw(
-            &self.home,
-            &self.identity.raw,
-            crate::identity::DEFAULT_TTL_SECS,
-        ) {
-            crate::commands::audit(
+        // keep working. Revocation fails closed; expiry is extended in place
+        // only when it actually lapsed. Extending on every call rewrote the
+        // token store and appended an audit record under a cross-process lock,
+        // which adds a disk flush to every tool call and stalls slow machines.
+        if crate::identity::validate(&self.home, &self.identity.raw).is_err() {
+            let _ = crate::identity::extend_raw(
                 &self.home,
-                &self.app.app_id,
-                json!({
-                    "ts": crate::artifacts::now_secs(),
-                    "app_id": self.app.app_id,
-                    "app_version": self.app.version,
-                    "source": "agent",
-                    "action": "tool_denied",
-                    "token_id": self.identity.token_id,
-                    "reason": e.to_string()
-                }),
+                &self.identity.raw,
+                crate::identity::DEFAULT_TTL_SECS,
             );
-            return Err(e);
         }
         // Re-check the (possibly extended) raw token on every tool call.
         if let Err(e) = crate::identity::validate(&self.home, &self.identity.raw) {
