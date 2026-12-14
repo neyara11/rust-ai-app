@@ -4488,6 +4488,25 @@ html[data-theme="light"] .mode-overlay {
   border-color: var(--bad-line);
 }
 
+.chat-notices {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.msg.notice {
+  align-self: stretch;
+  padding: 9px 12px;
+  border: 1px solid var(--warn-line);
+  border-radius: 10px;
+  background: var(--warn-soft);
+  color: var(--warn);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 .msg.reasoning {
   align-self: stretch;
   max-width: 100%;

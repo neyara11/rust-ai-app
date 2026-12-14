@@ -3613,6 +3613,12 @@ pub fn completed_after(raw: &Value, since_ms: u64) -> bool {
     let Some(info) = last.and_then(|message| message.get("info")) else {
         return false;
     };
+    // An assistant message that ended with a provider/model error is not a
+    // successful turn: otherwise the UI would publish it as a finished answer
+    // and swallow the final error banner after all retries fail.
+    if info.get("error").map(|error| !error.is_null()).unwrap_or(false) {
+        return false;
+    }
     let created = info
         .get("time")
         .and_then(|time| time.get("created"))
@@ -4738,6 +4744,16 @@ mod tests {
             "parts": []
         }]);
         assert!(!completed_after(&running, 900));
+
+        let errored = json!([{
+            "info": {
+                "role": "assistant",
+                "error": { "name": "APIError" },
+                "time": { "created": 1000, "completed": 2000 }
+            },
+            "parts": []
+        }]);
+        assert!(!completed_after(&errored, 900));
     }
 
     #[test]

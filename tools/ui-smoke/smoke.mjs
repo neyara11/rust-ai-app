@@ -116,6 +116,38 @@ try {
   await page.waitForSelector('.diagram-block[data-diagram="mermaid"] svg', { timeout: 15000 });
   await page.waitForSelector('.diagram-block[data-diagram="chart"] canvas', { timeout: 15000 });
 
+  // LLM retry/error notices must stay in the chat across history re-renders
+  // instead of living only in a disappearing toast.
+  await page.evaluate(() => {
+    chatRetryNotice({
+      attempt: 2,
+      max_attempts: 4,
+      delay_ms: 3000,
+      message: "engine HTTP 503: service unavailable",
+    });
+    renderChat(ctx.chatItems);
+    chatInterrupted("engine HTTP 503: service unavailable");
+    renderChat(ctx.chatItems);
+  });
+  assert(
+    (await page.locator("#chat-log .msg.notice").textContent()).includes(
+      "engine HTTP 503: service unavailable",
+    ),
+    "retry notice was not rendered in the chat",
+  );
+  assert(
+    (await page.locator("#chat-log .msg.notice").textContent()).includes("Повтор 2/4 через 3 с"),
+    "retry notice is missing the attempt countdown",
+  );
+  assert(
+    (await page.locator("#chat-log .msg.error.interrupted").count()) === 1,
+    "final error banner was removed by history re-render",
+  );
+  await page.evaluate(() => {
+    resetChatNotices();
+    renderChat(ctx.chatItems);
+  });
+
   // Prompt navigator: one pin per user message, hover preview, click target.
   assert(
     (await page.locator("#chat-prompt-nav .prompt-pin").count()) > 0,

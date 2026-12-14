@@ -463,6 +463,7 @@ const ctx = {
   attachments: [],
   pendingPermissions: [],
   resolvedPermissionIds: new Set(),
+  chatNotices: [],
   turnStartedAt: null,
   chatStart: null,
   reasoning: "",
@@ -800,6 +801,7 @@ async function openApp(appId) {
 
     showWorkspaceTab("chat");
     $("chat-log").innerHTML = "";
+    resetChatNotices();
     renderChatList();
     renderChat([]);
     renderChatMeta();
@@ -850,6 +852,7 @@ async function closeApp() {
     if (search) search.value = "";
     renderChatList();
     $("chat-log").innerHTML = "";
+    resetChatNotices();
     ctx.rendered = [];
     const promptNav = $("chat-prompt-nav");
     if (promptNav) {
@@ -2049,7 +2052,10 @@ function renderChat(items, streaming = false) {
   const atBottom = nearLogBottom(log);
 
   if (!items || !items.length) {
-    if (log.querySelector(".chat-empty")) return;
+    if (log.querySelector(".chat-empty")) {
+      renderChatNotices();
+      return;
+    }
     destroyCharts(log);
     log.innerHTML = "";
     rendered.length = 0;
@@ -2069,6 +2075,7 @@ function renderChat(items, streaming = false) {
       <p>Сессия изолирована. Вызовы инструментов ограничены контрактом пакета и проходят через платформенный шлюз.</p>
       <div class="prompt-starters">${starters}</div>`;
     log.appendChild(empty);
+    renderChatNotices();
     applyMessageSearch();
     renderPromptNav();
     updateContextMeter([]);
@@ -2080,6 +2087,8 @@ function renderChat(items, streaming = false) {
     log.innerHTML = "";
     rendered.length = 0;
   }
+  const noticesBox = log.querySelector(".chat-notices");
+  if (noticesBox) noticesBox.remove();
 
   for (let i = 0; i < items.length; i++) {
     const fingerprint = chatItemKey(items[i]);
@@ -2112,13 +2121,14 @@ function renderChat(items, streaming = false) {
       log.removeChild(entry.node);
     }
   }
-  while (log.children.length > items.length) {
-    const last = log.lastElementChild;
-    if (last && last.classList.contains("chat-thinking")) break;
-    destroyCharts(last);
-    log.removeChild(last);
+  for (const child of [...log.children]) {
+    if (child.classList.contains("chat-thinking")) continue;
+    if (rendered.some((entry) => entry.node === child)) continue;
+    destroyCharts(child);
+    child.remove();
   }
 
+  renderChatNotices();
   enhanceDiagrams(log);
   if (!streaming) applyMessageSearch();
   renderPromptNav();
@@ -2668,43 +2678,106 @@ function fmtNum(value) {
   return String(value);
 }
 
-function chatInterrupted(message) {
-  const log = $("chat-log");
-  const stick = nearLogBottom(log);
-  const div = document.createElement("div");
-  div.className = "msg error interrupted";
-  const text = document.createElement("span");
-  text.textContent = `Ход прерван: ${message}`;
-  const retry = document.createElement("button");
-  retry.type = "button";
-  retry.className = "ghost small";
-  retry.dataset.retryTurn = "1";
-  retry.textContent = "Повторить";
-  div.append(text, retry);
-  log.appendChild(div);
-  if (stick) log.scrollTop = log.scrollHeight;
+function resetChatNotices() {
+  ctx.chatNotices = [];
+  const box = $("chat-log")?.querySelector(".chat-notices");
+  if (box) box.remove();
 }
 
-function chatError(message) {
-  const log = $("chat-log");
-  const stick = nearLogBottom(log);
-  // Engine-start failures can be reported by more than one caller (openApp and
-  // dispatchTurn). Do not stack identical banners back to back.
-  const last = log.lastElementChild;
-  if (
-    last &&
-    last.classList.contains("msg") &&
-    last.classList.contains("error") &&
-    last.textContent === message
-  ) {
-    if (stick) log.scrollTop = log.scrollHeight;
-    return;
+function buildChatNotice(notice) {
+  if (notice.kind === "retry") {
+    const div = document.createElement("div");
+    div.className = "msg notice retry";
+    div.textContent = notice.text;
+    return div;
+  }
+  if (notice.interrupted) {
+    const div = document.createElement("div");
+    div.className = "msg error interrupted";
+    const text = document.createElement("span");
+    text.textContent = `Ход прерван: ${notice.text}`;
+    const retry = document.createElement("button");
+    retry.type = "button";
+    retry.className = "ghost small";
+    retry.dataset.retryTurn = "1";
+    retry.textContent = "Повторить";
+    div.append(text, retry);
+    return div;
   }
   const div = document.createElement("div");
   div.className = "msg error";
-  div.textContent = message;
-  log.appendChild(div);
-  if (stick) log.scrollTop = log.scrollHeight;
+  div.textContent = notice.text;
+  return div;
+}
+
+function renderChatNotices() {
+  const log = $("chat-log");
+  if (!log) return;
+  const notices = ctx.chatNotices || [];
+  let box = log.querySelector(".chat-notices");
+  if (!notices.length) {
+    if (box) box.remove();
+    return;
+  }
+  if (!box) {
+    box = document.createElement("div");
+    box.className = "chat-notices";
+  }
+  box.replaceChildren(...notices.map(buildChatNotice));
+  const thinking = log.querySelector(".chat-thinking");
+  if (thinking) {
+    log.insertBefore(box, thinking);
+  } else if (box.parentNode !== log || log.lastElementChild !== box) {
+    log.appendChild(box);
+  }
+}
+
+function addChatNotice(notice) {
+  const log = $("chat-log");
+  const stick = log ? nearLogBottom(log) : false;
+  const notices = ctx.chatNotices || (ctx.chatNotices = []);
+  if (notice.kind === "error") {
+    const last = notices[notices.length - 1];
+    if (
+      last &&
+      last.kind === "error" &&
+      last.interrupted === notice.interrupted &&
+      last.text === notice.text
+    ) {
+      if (stick && log) log.scrollTop = log.scrollHeight;
+      return;
+    }
+  }
+  notices.push(notice);
+  renderChatNotices();
+  if (stick && log) log.scrollTop = log.scrollHeight;
+}
+
+function chatRetryNotice(payload) {
+  const attempt = Math.max(1, Number(payload.attempt) || 1);
+  const maxAttempts = Math.max(attempt, Number(payload.max_attempts) || attempt);
+  const seconds = Math.max(1, Math.round(Number(payload.delay_ms || 0) / 1000));
+  const reason = String(payload.message || "").trim().replace(/[.\s]+$/, "");
+  addChatNotice({
+    kind: "retry",
+    text: `Сбой шлюза/модели: ${reason || "неизвестная ошибка"}. Повтор ${attempt}/${maxAttempts} через ${seconds} с…`,
+  });
+}
+
+function chatInterrupted(message) {
+  addChatNotice({
+    kind: "error",
+    interrupted: true,
+    text: String(message || "движок перестал отвечать"),
+  });
+}
+
+function chatError(message) {
+  addChatNotice({
+    kind: "error",
+    interrupted: false,
+    text: String(message || "ошибка движка"),
+  });
 }
 
 let busyTimer = null;
@@ -3406,6 +3479,7 @@ async function newChat() {
     ctx.acceptStream = false;
     ctx.streamingItems = [];
     setBusy(false);
+    resetChatNotices();
     renderChat([]);
     await refreshChats();
     renderPermissionPrompt();
@@ -3420,6 +3494,7 @@ async function selectChat(sessionId) {
     await invoke("chat_select", { app_id: ctx.appId, session_id: sessionId });
     ctx.chatId = sessionId;
     setBusy(false);
+    resetChatNotices();
     await loadHistory();
     renderChatList();
     renderPermissionPrompt();
@@ -3441,6 +3516,7 @@ async function deleteChat(sessionId) {
     ctx.chatId = info.session;
     forgetChatLocalState(ctx.appId, sessionId);
     await refreshChats();
+    resetChatNotices();
     await loadHistory();
     ctx.pendingPermissions = (ctx.pendingPermissions || []).filter(
       (item) => item.session_id !== sessionId,
@@ -4050,6 +4126,7 @@ async function sendChat() {
 /// composer and the "Повторить" button on an interrupted turn.
 async function dispatchTurn(text, attachments, variant) {
   const appId = ctx.appId;
+  resetChatNotices();
   try {
     const chat = await ensureChat();
     // The start is tied to the app that was open when the turn was queued.
@@ -4398,10 +4475,7 @@ function bindChatEvents() {
     if (payload.app_id !== ctx.appId) return;
     if (payload.session && payload.session !== ctx.chatId) return;
     if (!forCurrentTurn(payload)) return;
-    const seconds = Math.max(1, Math.round(Number(payload.delay_ms || 0) / 1000));
-    toast(
-      `Сбой шлюза/модели, повторяю ${payload.attempt}/${payload.max_attempts} через ${seconds} с…`,
-    );
+    chatRetryNotice(payload);
   });
 }
 
@@ -5702,6 +5776,7 @@ async function saveAppPermissions(inherit) {
   ctx.chatId = null;
   ctx.chatItems = [];
   ctx.pendingPermissions = [];
+  resetChatNotices();
   renderChat([]);
   renderPermissionPrompt();
   await ensureChat().catch(() => {});
@@ -5753,6 +5828,7 @@ async function saveConfig() {
     ctx.chatStart = null;
     ctx.chatItems = [];
     setBusy(false);
+    resetChatNotices();
     renderChat([]);
     renderChatMeta();
     renderLlmSettings();
