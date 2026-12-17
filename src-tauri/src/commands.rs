@@ -1044,13 +1044,19 @@ pub fn reset_hung_sessions(state: tauri::State<'_, AppState>) -> Result<serde_js
     }))
 }
 
+#[derive(Serialize)]
+pub struct WorkspaceChoice {
+    pub path: String,
+    pub interrupted: bool,
+}
+
 /// Lets the user pick the working folder for an app. The agent's file tools
 /// are confined to this folder.
 #[tauri::command(rename_all = "snake_case")]
 pub async fn choose_workspace(
     app: tauri::AppHandle,
     app_id: String,
-) -> Result<Option<String>> {
+) -> Result<Option<WorkspaceChoice>> {
     manifest::parse_id(&app_id, "app")?;
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
@@ -1060,17 +1066,55 @@ pub async fn choose_workspace(
         else {
             return Ok(None);
         };
+        // Claim the start slot so chat_open cannot install an engine while the
+        // folder is being swapped, and wait out a start that is already running.
+        let deadline = Instant::now() + Duration::from_secs(40);
+        loop {
+            {
+                let mut starting = state
+                    .starting
+                    .lock()
+                    .map_err(|_| Error::Msg("engine start lock poisoned".to_string()))?;
+                if starting.insert(app_id.clone()) {
+                    break;
+                }
+            }
+            if Instant::now() > deadline {
+                return msg("the engine is already starting for this app");
+            }
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        let _starting = StartingGuard {
+            state: &*state,
+            app_id: app_id.clone(),
+        };
+        let interrupted = state
+            .busy
+            .lock()
+            .map(|busy| {
+                let prefix = format!("{app_id}:");
+                busy.keys().any(|key| key.starts_with(&prefix))
+            })
+            .unwrap_or(false);
         config::set_workspace(&state.home, &app_id, &path)?;
+        // The old engine's MCP proxy is bound to the previous folder; replace
+        // only this app's engine and leave other apps' running turns alone.
+        cancel_package_tool(&state.home, &app_id);
+        if let Ok(mut engines) = state.engines.lock() {
+            engines.remove(&app_id);
+        }
+        clear_busy_for_app(&app, &app_id);
         // Workspace-scoped grants and in-flight approvals no longer apply.
         permissions::revoke_app_grants(&state.home, &app_id);
         clear_session_grants(&state, &app_id, None);
         clear_pending_for_app(&app, &app_id);
-        // Only this app's engine is bound to the old folder; keep other apps'
-        // running turns alive.
-        if let Ok(mut engines) = state.engines.lock() {
-            engines.remove(&app_id);
+        if let Ok(mut restart) = state.pending_restart.lock() {
+            restart.remove(&app_id);
         }
-        Ok(Some(path.display().to_string()))
+        Ok(Some(WorkspaceChoice {
+            path: path.display().to_string(),
+            interrupted,
+        }))
     })
     .await
     .map_err(|e| Error::Msg(format!("workspace dialog failed: {e}")))?

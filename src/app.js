@@ -258,7 +258,7 @@ const browserMock = (() => {
           workspace: `D:\\work\\${args.app_id}`,
         };
       case "choose_workspace":
-        return `D:\\work\\${args.app_id}`;
+        return { path: `D:\\work\\${args.app_id}`, interrupted: false };
       case "workspace_file_open":
       case "workspace_file_reveal":
       case "workspace_open_folder":
@@ -885,17 +885,47 @@ async function closeApp() {
 
 async function pickWorkspace() {
   if (!ctx.appId) return;
-  let path;
+  const appId = ctx.appId;
+  let choice;
   try {
-    path = await invoke("choose_workspace", { app_id: ctx.appId });
+    choice = await invoke("choose_workspace", { app_id: appId });
   } catch (e) {
     return toast(String(e), true);
   }
-  if (!path) return;
-  const appId = ctx.appId;
-  await closeApp();
-  await openApp(appId);
-  toast(`Рабочая папка: ${path}`);
+  if (!choice) return;
+  // The folder belongs to the app that asked for it; never touch the UI of an
+  // app the user may have switched to while the dialog was open.
+  if (ctx.appId !== appId) return;
+  const folder = $("ws-folder");
+  if (folder) folder.textContent = choice.path;
+  // The backend stopped only this app's engine and cleared its busy state.
+  // Let a start that was already in flight settle before replacing it.
+  const pendingStart =
+    ctx.chatStart && ctx.chatStart.app === appId ? ctx.chatStart.promise : null;
+  if (pendingStart) {
+    try {
+      await pendingStart;
+    } catch (_) {}
+    if (ctx.appId !== appId) return;
+  }
+  // Recreate the engine in place: the chat list and selected dialog stay in UI.
+  ctx.chat = null;
+  ctx.chatStart = null;
+  ctx.acceptStream = false;
+  ctx.streamingItems = [];
+  ctx.pendingPermissions = (ctx.pendingPermissions || []).filter(
+    (item) => item.app_id !== appId,
+  );
+  renderPermissionPrompt();
+  setBusy(false);
+  try {
+    await ensureChat();
+  } catch (e) {
+    if (ctx.appId === appId) chatError(String(e));
+  }
+  if (ctx.appId !== appId) return;
+  if (choice.interrupted) chatInterrupted("смена рабочей папки");
+  toast(`Рабочая папка: ${choice.path}`);
 }
 
 async function openWorkspaceFile(name, action) {
@@ -3439,6 +3469,10 @@ async function ensureChat() {
       await refreshChats();
     } else if (!(ctx.chats || []).some((c) => c.id === ctx.chatId) && (ctx.chats || []).length) {
       ctx.chatId = ctx.chats[0].id;
+      await invoke("chat_select", { app_id: appId, session_id: ctx.chatId });
+    } else if ((ctx.chats || []).some((c) => c.id === ctx.chatId)) {
+      // After an engine restart the backend may resume another session; keep
+      // the exact dialog the user was looking at selected.
       await invoke("chat_select", { app_id: appId, session_id: ctx.chatId });
     }
     await loadHistory();
