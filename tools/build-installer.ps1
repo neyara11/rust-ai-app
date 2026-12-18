@@ -71,6 +71,10 @@ if (-not $SkipSign) {
 
 Push-Location $srcTauri
 try {
+    $stagedDevApps = Join-Path $srcTauri "target\release\dev-apps"
+    if (Test-Path -LiteralPath $stagedDevApps) {
+        Remove-Item -LiteralPath $stagedDevApps -Recurse -Force
+    }
     & cargo @buildArgs
     if ($LASTEXITCODE -ne 0) { throw "tauri build failed" }
 } finally {

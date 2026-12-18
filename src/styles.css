@@ -1201,25 +1201,6 @@ button:focus-visible,
   margin-top: 7px;
 }
 
-.install-quick {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
-  margin-top: 8px;
-  padding-top: 8px;
-  border-top: 1px dashed var(--line);
-}
-
-.install-quick .chip-btn {
-  padding: 2px 7px;
-  border-radius: 6px;
-  background: var(--bg-elevated);
-  border: 1px solid var(--line-strong);
-  color: var(--text-secondary);
-  font-size: 10.5px;
-}
-
 .catalog-toolbar {
   display: flex;
   align-items: center;
@@ -3838,10 +3819,6 @@ button:focus-visible,
   }
   .inst-acts {
     margin-top: 5px;
-  }
-  .install-quick {
-    margin-top: 6px;
-    padding-top: 6px;
   }
   .catalog-toolbar {
     padding: 7px 0 8px;

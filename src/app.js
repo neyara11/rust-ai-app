@@ -634,7 +634,7 @@ function renderApps() {
     box.innerHTML = `
       <div class="empty-catalog">
         <div class="title">Ни одного подписанного пакета пока не установлено</div>
-        <p class="muted small">Укажите путь к папке пакета (например, <code class="mono">dev-apps/doc-writer</code>) или нажмите кнопку быстрой установки выше.</p>
+        <p class="muted small">Укажите путь к папке пакета или .zip-архиву либо выберите его кнопками выше.</p>
       </div>`;
     return;
   }
@@ -6193,13 +6193,6 @@ function bind() {
   $("install-btn").addEventListener("click", installApp);
   $("install-pick-file").addEventListener("click", () => pickPackage("file"));
   $("install-pick-folder").addEventListener("click", () => pickPackage("folder"));
-
-  document.querySelectorAll("[data-quick-install]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      $("install-path").value = btn.dataset.quickInstall;
-      installApp();
-    });
-  });
 
   $("apps").addEventListener("click", (e) => {
     const open = e.target.closest("[data-open]");

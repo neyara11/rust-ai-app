@@ -480,7 +480,7 @@ pub async fn list_apps(
 
 /// Resolves a package path typed by the user. Relative paths are looked up in
 /// the app's resource directory (bundled `dev-apps/`), then in the current
-/// working directory, so the quick-install chips work in the installed build.
+/// working directory, so bundled packages resolve in the installed build.
 fn resolve_package_path(app: &tauri::AppHandle, raw: &str) -> Option<PathBuf> {
     let direct = PathBuf::from(raw);
     if direct.exists() {
