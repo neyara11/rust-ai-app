@@ -70,13 +70,14 @@ flowchart TB
 | UI | каталог, чат, настройки, инструменты, мастер пакета, подтверждения | `src/app.js`, `src/styles.css`, `design-next/` |
 | Реестр пакетов | установка/обновление/откат, проверка подписи, версии, allowlist, режим | `registry.rs`, `manifest.rs`, `allowlist.rs`, `seal.rs` |
 | Движок | оркестрация хода, вызовы LLM, вызовы tools через MCP | `engine.rs`, sidecar `opencode.exe` |
-| Tool gateway | маршрутизация `files`/`memory`/`skills`/`artifacts`/`package`/`remote MCP`, проверки прав и токена, лимиты, дампы | `proxy.rs` |
+| Tool gateway | маршрутизация `files`/`memory`/`skills`/`artifacts`/`calculator`/`package`/`remote MCP`, проверки прав и токена, лимиты, дампы | `proxy.rs` |
 | Права и подтверждения | карта tools и потоков, режимы `allow/ask/deny`, гранты | `permissions.rs`, UI-брокер |
 | Идентичность | выпуск/продление/отзыв capability-токена, `token_id` | `identity.rs` |
 | Секреты | DPAPI-хранилище, per-app неймспейс, запрет зарезервированных имён | `secrets.rs` |
 | Аудит | JSONL-события `user`/`agent`/`tool`/`llm`/`token` с ротацией | `commands.rs`, `audit/` |
 | Артефакты | крупный вывод tools, дампы сессий, read-only инструменты | `artifacts.rs` |
 | Память | факты в скоупе «приложение + рабочая папка» | `memory.rs` |
+| Калькулятор | безопасный разбор и вычисление выражений модели без побочных эффектов | `calculator.rs` |
 | Пакетирование | `eco-pack build/validate/sign`, импорт, проверка манифеста | `pack.rs`, `tools/pack/` |
 | CLI | `--install`, `--verify`, `--revoke`, `--mcp-proxy`, диагностика | `src-tauri/src/main.rs` |
 
@@ -178,7 +179,8 @@ sequenceDiagram
   `platform_artifact_*`;
 - в MCP добавляются `X-Agent-Id`, `X-Agent-Version`, `X-Agent-Token-Id`, `X-User`,
   `X-Request-Id`;
-- read-инструменты доступны без подтверждения, write/exec — по политике `ask`.
+- read-инструменты (включая всегда доступный `platform_calculate`) доступны без
+  подтверждения, write/exec — по политике `ask`.
 
 ### 6.3. Установка и откат
 

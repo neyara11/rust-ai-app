@@ -1,4 +1,4 @@
-﻿use crate::config::UserConfig;
+use crate::config::UserConfig;
 use crate::manifest::Manifest;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -236,6 +236,19 @@ pub fn tool_map(app: &Manifest) -> BTreeMap<String, ToolInfo> {
 
 pub fn tool_map_with_memory(app: &Manifest, memory_enabled: bool) -> BTreeMap<String, ToolInfo> {
     let mut map = BTreeMap::new();
+
+    // The calculator is a read-only, always-on platform tool.
+    insert_tool(
+        &mut map,
+        ToolInfo {
+            action: "platform_calculate".to_string(),
+            tool: "calculate".to_string(),
+            stream: "read".to_string(),
+            package_exec: false,
+            bin: None,
+            bin_sha256: None,
+        },
+    );
 
     for (name, stream) in [
         ("artifact_list", "read"),
@@ -736,6 +749,18 @@ mod tests {
     }
 
     #[test]
+    fn calculator_is_a_read_only_platform_tool() {
+        let map = tool_map(&manifest());
+        let calculator = map.get("platform_calculate").expect("calculator must always be present");
+        assert_eq!(calculator.stream, "read");
+        assert!(!calculator.can_always());
+        assert_eq!(
+            mode_for_tool(&PermissionPolicy::default(), calculator),
+            PermissionMode::Allow
+        );
+    }
+
+    #[test]
     fn grant_is_bound_to_version_workspace_mode_and_binary_hash() {
         let app = manifest();
         let mut cfg = cfg();
@@ -846,6 +871,4 @@ mod tests {
         assert!(new_grant(&pending, &ctx).is_none());
     }
 }
-
-
 

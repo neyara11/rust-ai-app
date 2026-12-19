@@ -49,6 +49,8 @@ const FILE_TOOLS: &[&str] = &["list_files", "read_file", "write_file", "append_f
 /// agent can read a truncated tool result instead of asking the user to grep
 /// the Artifacts panel by hand.
 const ARTIFACT_TOOLS: &[&str] = &["artifact_list", "artifact_search", "artifact_read"];
+/// Platform-owned, always-on arithmetic. No package files or workspace access.
+const CALCULATE_TOOL: &str = "calculate";
 /// Platform-owned fact memory, enabled per app. Scope is bound by the gateway.
 const MEMORY_TOOLS: &[&str] = &[
     "memory_save",
@@ -681,6 +683,9 @@ pub fn gateway_tool_names(
         out.push((*name).to_string());
     }
 
+    // A stateless built-in: every app gets it without declaring a capability.
+    out.push(CALCULATE_TOOL.to_string());
+
     if memory_enabled {
         for name in MEMORY_TOOLS {
             out.push((*name).to_string());
@@ -702,6 +707,7 @@ pub fn gateway_tool_names(
 enum Route {
     Files,
     Artifacts,
+    Calculate,
     Memory,
     /// Platform-owned skill loader: reads `skills/<name>/SKILL.md` from the
     /// signed package. Exposed only when the package ships skills.
@@ -922,6 +928,11 @@ impl Proxy {
             self.routes.insert((*name).to_string(), Route::Artifacts);
         }
         tools.extend(artifact_specs());
+
+        // The calculator is reserved too: a package cannot shadow the
+        // platform-owned implementation with an executable of the same name.
+        self.routes.insert(CALCULATE_TOOL.to_string(), Route::Calculate);
+        tools.push(calculate_spec());
 
         // App-provided executables (the package owns them).
         for tool in self.app.tools.clone() {
@@ -1547,7 +1558,7 @@ impl Proxy {
         }
         let started = Instant::now();
         let result_limit = match &route {
-            Route::Files | Route::Skill | Route::Artifacts | Route::Memory => {
+            Route::Files | Route::Skill | Route::Artifacts | Route::Calculate | Route::Memory => {
                 MAX_READ_BYTES + RESULT_ENVELOPE_MARGIN
             }
             _ => mcp::MAX_RESPONSE_BYTES,
@@ -1559,6 +1570,7 @@ impl Proxy {
                 crate::memory::call(&self.home, &self.app.app_id, &self.workspace, name, &arguments)
             }
             Route::Skill => skill_call(&self.app, &self.package_dir, &arguments),
+            Route::Calculate => calculate_call(&arguments),
             Route::Remote { server, tool } => {
                 self.remote_call(server, tool, arguments.clone(), &request_id)
             }
@@ -1670,6 +1682,7 @@ impl Proxy {
             Route::Memory => ("memory".to_string(), name.to_string()),
             Route::Skill => ("skills".to_string(), name.to_string()),
             Route::Artifacts => ("artifacts".to_string(), name.to_string()),
+            Route::Calculate => ("calculator".to_string(), name.to_string()),
             Route::Package { tool, .. } => ("package".to_string(), tool.clone()),
             Route::Remote { server, tool } => (server.clone(), tool.clone()),
         };
@@ -1711,6 +1724,7 @@ impl Proxy {
             Route::Memory => ("memory".to_string(), name.to_string()),
             Route::Skill => ("skills".to_string(), name.to_string()),
             Route::Artifacts => ("artifacts".to_string(), name.to_string()),
+            Route::Calculate => ("calculator".to_string(), name.to_string()),
             Route::Package { tool, .. } => ("package".to_string(), tool.clone()),
             Route::Remote { server, tool } => (server.clone(), tool.clone()),
         };
@@ -2105,6 +2119,33 @@ fn artifact_specs() -> Vec<Value> {
             }
         }),
     ]
+}
+
+fn calculate_spec() -> Value {
+    json!({
+        "name": "calculate",
+        "description": "Вычислить математическое выражение точно, без доступа к файлам, сети или рабочей папке. Поддерживаются числа (включая 1.5e3), операторы + - * / ^, скобки, унарный минус, постфиксный процент (15% = 0.15), константы pi и e и функции sqrt, abs, sin, cos, tan, asin, acos, atan, ln, log10, log2, exp, floor, ceil, trunc, round(x[, digits]), pow(a, b). Углы тригонометрических функций задаются в радианах. Базовые + - * / вычисляются в десятичной арифметике с точностью до 18 знаков после точки; нецелые степени и трансцендентные функции округляются до 15 значащих цифр. Вызывай инструмент для точных вычислений вместо счёта в уме. Десятичный разделитель — точка.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "expression": {
+                    "type": "string",
+                    "description": "Арифметическое выражение, например (1250 * 1.2 - 300) / 4"
+                }
+            },
+            "required": ["expression"],
+            "additionalProperties": false
+        }
+    })
+}
+
+fn calculate_call(args: &Value) -> Result<Value> {
+    let expression = text_arg(args, "expression")?;
+    let result = crate::calculator::evaluate(expression).map_err(Error::Msg)?;
+    Ok(json!({
+        "expression": expression,
+        "result": result
+    }))
 }
 
 fn package_spec(tool: &ToolDef) -> Value {
@@ -2723,6 +2764,7 @@ mod tests {
         assert!(names.contains(&"write_file".to_string()));
         assert!(names.contains(&"artifact_read".to_string()));
         assert!(names.contains(&"artifact_search".to_string()));
+        assert!(names.contains(&"calculate".to_string()));
 
         let mut app = test_manifest();
         app.capabilities.file_scopes.clear();
@@ -2730,7 +2772,20 @@ mod tests {
         assert!(!names.contains(&"read_file".to_string()));
         // Dumps are the app's own output, so they stay available without files.
         assert!(names.contains(&"artifact_read".to_string()));
+        assert!(names.contains(&"calculate".to_string()));
         let _ = fs::remove_dir_all(&empty);
+    }
+
+    #[test]
+    fn calculator_spec_and_call_are_platform_owned() {
+        let spec = calculate_spec();
+        assert_eq!(spec["name"], "calculate");
+        assert_eq!(spec["inputSchema"]["required"], json!(["expression"]));
+
+        let result = calculate_call(&json!({ "expression": "(1250 * 1.2 - 300) / 4" })).unwrap();
+        assert_eq!(result["result"], "300");
+        assert!(calculate_call(&json!({})).is_err());
+        assert!(calculate_call(&json!({ "expression": "1 / 0" })).is_err());
     }
 
     #[test]

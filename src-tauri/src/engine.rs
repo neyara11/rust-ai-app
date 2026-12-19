@@ -1907,6 +1907,13 @@ fn platform_tools_prompt(
         );
     }
     lines.push(
+        "- `platform_calculate` — точные вычисления по выражению `expression`: \
+         арифметика `+ - * / ^`, скобки, проценты (`15%` = `0.15`), константы `pi` и `e`, \
+         `sqrt`, `abs`, тригонометрия, логарифмы и округление. Используй его для \
+         вычислений вместо счёта в уме; углы — в радианах, разделитель — точка."
+            .to_string(),
+    );
+    lines.push(
         "- `platform_artifact_list`, `platform_artifact_search`, `platform_artifact_read` \
          — дампы сессий и полный вывод крупных tool-результатов. Если инструмент вернул \
          `truncated`, не считай `preview` полным ответом: дочитай через \
@@ -4344,6 +4351,12 @@ mod tests {
         let (config, _, _, _) =
             build_config(&app, &cfg, &secrets, &gateway, &home, &token, "user", None).unwrap();
 
+        assert_eq!(
+            config["permission"]["platform_calculate"],
+            json!("allow"),
+            "the built-in calculator must be callable without an approval prompt"
+        );
+
         let ua = json!(format!(
             "ECO-AIOps/{} file-notes/0.1.0",
             env!("CARGO_PKG_VERSION")
@@ -4435,6 +4448,7 @@ mod tests {
         let prompt = platform_tools_prompt(&app, &dir, false);
         assert!(prompt.contains("platform_read_file"));
         assert!(prompt.contains("platform_artifact_read"));
+        assert!(prompt.contains("platform_calculate"));
         assert!(prompt.contains("truncated"));
         assert!(prompt.contains("platform_docx_export"));
         assert!(prompt.contains("--input/--output"));
@@ -4444,6 +4458,7 @@ mod tests {
         assert!(!prompt.contains("platform_read_file"));
         // Dumps stay available without a workspace scope.
         assert!(prompt.contains("platform_artifact_search"));
+        assert!(prompt.contains("platform_calculate"));
 
         let prompt = platform_tools_prompt(&app, &dir, true);
         assert!(prompt.contains("platform_memory_save"));

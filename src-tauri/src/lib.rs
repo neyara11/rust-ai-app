@@ -1,5 +1,6 @@
 pub mod artifacts;
 pub mod allowlist;
+pub mod calculator;
 pub mod commands;
 pub mod config;
 pub mod engine;
