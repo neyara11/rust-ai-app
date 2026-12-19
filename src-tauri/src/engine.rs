@@ -386,6 +386,25 @@ fn build_parts(text: &str, attachments: &[AttachmentInput]) -> Vec<Value> {
     parts
 }
 
+/// Per-request clock context. The timestamp is evaluated when the outgoing
+/// request is built, so a resumed chat never reuses the time from app start.
+fn platform_time_context(at: chrono::DateTime<chrono::FixedOffset>) -> String {
+    format!(
+        "[platform-time: {}, {}]",
+        at.format("%Y-%m-%dT%H:%M:%S%:z"),
+        at.format("%A")
+    )
+}
+
+fn system_with_request_time(base: &str, at: chrono::DateTime<chrono::FixedOffset>) -> String {
+    let context = platform_time_context(at);
+    if base.is_empty() {
+        context
+    } else {
+        format!("{base}\n\n{context}")
+    }
+}
+
 /// A file copied from the chat into `<workspace>/inbox`.
 #[derive(Debug, Clone, Serialize)]
 pub struct StagedAttachment {
@@ -1790,10 +1809,10 @@ fn read_system_prompt(package_dir: &Path, app: &manifest::Manifest) -> Result<St
     Ok(std::fs::read_to_string(path)?)
 }
 
-/// Full system prompt sent to the engine: the package prompt, skills, the
-/// environment note and the generated platform tool guide. Shared with the
-/// `--system-prompt` diagnostic so what is printed is exactly what the model
-/// receives.
+/// Static system prompt sent to the engine: the package prompt, skills, the
+/// environment note and the generated platform tool guide. The `--system-prompt`
+/// diagnostic prints this static part; `prompt_raw` appends the current request
+/// time to every outgoing model request.
 pub fn compose_system_prompt(
     package_dir: &Path,
     app: &manifest::Manifest,
@@ -1820,7 +1839,7 @@ pub fn compose_system_prompt(
             system.push_str("\n\n---\n\n## Скилы приложения\n\nДоступны скилы: ");
             system.push_str(&names);
             system.push_str(
-                ".\nПеред выполнением задачи загрузи нужный скил инструментом platform_skill: {\"action\":\"read\",\"name\":\"<имя>\"}. Список скилов: {\"action\":\"list\"}. Работай строго по загруженному скилу; зависимые скилы загружай тем же инструментом по мере необходимости.\n",
+                ".\nПеред выполнением задачи загрузи нужный скил инструментом platform_skill: {\"action\":\"read\",\"name\":\"<имя>\"}. Список скилов: {\"action\":\"list\"}. Ответ содержит text, next_offset и eof; если eof:false, дочитай скил с offset=next_offset и склей страницы, пока eof не станет true. Работай по полному тексту скила; зависимые скилы загружай тем же инструментом по мере необходимости.\n",
             );
         }
     }
@@ -1874,7 +1893,33 @@ fn platform_tools_prompt(
              постраничное: `offset`/`limit` (`limit` — байты для текста и `.docx`, строки для \
              `.xlsx`), ответ содержит `next_offset` и `eof` — дочитывай, пока `eof` не станет \
              true. Держи страницу текста в пределах ~40 КБ, чтобы вывод инструмента доходил \
-             целиком. `platform_write_file`, `platform_append_file` — запись в рабочую папку."
+             целиком. `platform_write_file`, `platform_append_file` — запись в рабочую папку. \
+             `platform_delete_file` — необратимо удаляет один обычный файл внутри неё (не \
+             каталог и не символическую ссылку) и требует подтверждения по политике записи."
+                .to_string(),
+        );
+        lines.push(
+            "- `platform_search_files` — поиск по содержимому текстовых файлов рабочей папки. \
+             Передавай `query`; по умолчанию это буквальная подстрока, `regex: true` включает \
+             регулярное выражение, `case_sensitive: false` игнорирует регистр. Можно сузить \
+             поиск через `path`, `file_glob` (например `*.md`) и `max_results`. Используй его \
+             вместо чтения всех файлов подряд; проверяй `truncated` и при необходимости \
+             уточняй запрос."
+                .to_string(),
+        );
+        lines.push(
+            "- `platform_edit_file` — точечно заменить `old_string` на `new_string` в текстовом \
+             файле рабочей папки, не перезаписывая его целиком. По умолчанию фрагмент должен \
+             встречаться ровно один раз; для всех вхождений передай `replace_all: true`. \
+             Изменение проходит политику подтверждения записи."
+                .to_string(),
+        );
+        lines.push(
+            "- `platform_json_get` — значение JSON-файла по RFC 6901 `pointer`; массивы \
+             читаются страницами `offset`/`limit` с `next_offset`, `eof`, `truncated`. \
+             `platform_csv_read` — строки CSV по `offset`/`limit` с выбором `columns`, \
+             `delimiter` и `has_header`. Оба инструмента возвращают структурированные данные \
+             без загрузки файла целиком; при `eof: false` продолжай с `next_offset`."
                 .to_string(),
         );
     }
@@ -1902,7 +1947,9 @@ fn platform_tools_prompt(
     if !skill_texts(package_dir, &app.hashes).is_empty() {
         lines.push(
             "- `platform_skill` — список и загрузка скилов пакета: \
-             `{\"action\":\"list\"}` и `{\"action\":\"read\",\"name\":\"<имя>\"}`."
+             `{\"action\":\"list\"}` и `{\"action\":\"read\",\"name\":\"<имя>\"}`. Чтение \
+             постраничное: `offset`/`limit` в байтах (страница по умолчанию 40 КиБ), в ответе \
+             `next_offset`, `eof` и `bytes`. Дочитай до `eof: true`, прежде чем следовать скилу."
                 .to_string(),
         );
     }
@@ -3070,9 +3117,10 @@ impl ChatSession {
         model_id: &str,
     ) -> Result<Value> {
         let agent = turn_agent();
+        let system = system_with_request_time(&self.system, chrono::Local::now().fixed_offset());
         let mut payload = json!({
             "model": { "providerID": provider_id, "modelID": model_id },
-            "system": self.system,
+            "system": system,
             "parts": build_parts(text, attachments)
         });
         if let Some(variant) = variant {
@@ -4001,6 +4049,23 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn request_time_context_is_iso_with_offset_and_weekday() {
+        use chrono::TimeZone;
+        let at = chrono::FixedOffset::east_opt(3 * 3600)
+            .unwrap()
+            .with_ymd_and_hms(2026, 12, 19, 22, 15, 7)
+            .single()
+            .unwrap();
+        let stamp = platform_time_context(at);
+        assert_eq!(
+            stamp,
+            "[platform-time: 2026-12-19T22:15:07+03:00, Saturday]"
+        );
+        assert_eq!(system_with_request_time("base prompt", at), format!("base prompt\n\n{stamp}"));
+        assert_eq!(system_with_request_time("", at), stamp);
+    }
+
+    #[test]
     fn skills_keep_their_names_and_order() {
         let dir = std::env::temp_dir().join(format!("eco-engine-skills-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -4447,6 +4512,11 @@ mod tests {
         });
         let prompt = platform_tools_prompt(&app, &dir, false);
         assert!(prompt.contains("platform_read_file"));
+        assert!(prompt.contains("platform_search_files"));
+        assert!(prompt.contains("platform_edit_file"));
+        assert!(prompt.contains("platform_delete_file"));
+        assert!(prompt.contains("platform_json_get"));
+        assert!(prompt.contains("platform_csv_read"));
         assert!(prompt.contains("platform_artifact_read"));
         assert!(prompt.contains("platform_calculate"));
         assert!(prompt.contains("truncated"));
@@ -4456,6 +4526,11 @@ mod tests {
         app.capabilities.file_scopes.clear();
         let prompt = platform_tools_prompt(&app, &dir, false);
         assert!(!prompt.contains("platform_read_file"));
+        assert!(!prompt.contains("platform_search_files"));
+        assert!(!prompt.contains("platform_edit_file"));
+        assert!(!prompt.contains("platform_delete_file"));
+        assert!(!prompt.contains("platform_json_get"));
+        assert!(!prompt.contains("platform_csv_read"));
         // Dumps stay available without a workspace scope.
         assert!(prompt.contains("platform_artifact_search"));
         assert!(prompt.contains("platform_calculate"));
@@ -4464,6 +4539,36 @@ mod tests {
         assert!(prompt.contains("platform_memory_save"));
         assert!(prompt.contains("по одному факту"));
         assert!(prompt.contains("platform_memory_forget"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn skill_prompt_requires_reading_every_page() {
+        let dir = std::env::temp_dir().join(format!("eco-skill-pages-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("skills/alpha")).unwrap();
+        std::fs::create_dir_all(dir.join("skills/beta")).unwrap();
+        std::fs::write(dir.join("skills/alpha/SKILL.md"), "alpha body").unwrap();
+        std::fs::write(dir.join("skills/beta/SKILL.md"), "beta body").unwrap();
+        let mut app: manifest::Manifest = serde_json::from_value(json!({
+            "schema_version": 2,
+            "app_id": "skill-pages",
+            "name": "Skills",
+            "version": "0.1.0",
+            "profile": { "system_prompt": "" },
+            "hashes": {
+                "skills/alpha/SKILL.md": "sha256:a",
+                "skills/beta/SKILL.md": "sha256:b"
+            }
+        }))
+        .unwrap();
+        let prompt = compose_system_prompt(&dir, &app, false).unwrap();
+        assert!(prompt.contains("next_offset"));
+        assert!(prompt.contains("eof:false"));
+        assert!(prompt.contains("offset=next_offset"));
+        assert!(prompt.contains("`next_offset`"));
+        assert!(prompt.contains("`eof: true`"));
+        app.hashes.clear();
         let _ = std::fs::remove_dir_all(&dir);
     }
 

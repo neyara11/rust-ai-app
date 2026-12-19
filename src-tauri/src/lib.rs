@@ -16,10 +16,12 @@ pub mod registry;
 pub mod seal;
 pub mod secrets;
 pub mod state;
+pub mod structured;
 pub mod support;
 pub mod sync;
 pub mod svg_icon;
 pub mod workspace;
+pub mod workspace_search;
 
 use secrets::SecretStore;
 use state::AppState;

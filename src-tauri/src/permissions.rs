@@ -297,9 +297,14 @@ pub fn tool_map_with_memory(app: &Manifest, memory_enabled: bool) -> BTreeMap<St
     {
         for (name, stream) in [
             ("list_files", "read"),
+            ("search_files", "read"),
             ("read_file", "read"),
             ("write_file", "write"),
             ("append_file", "write"),
+            ("edit_file", "write"),
+            ("delete_file", "write"),
+            ("json_get", "read"),
+            ("csv_read", "read"),
         ] {
             insert_tool(
                 &mut map,
@@ -761,6 +766,65 @@ mod tests {
     }
 
     #[test]
+    fn workspace_search_is_a_read_only_file_tool() {
+        let map = tool_map(&manifest());
+        let search = map
+            .get("platform_search_files")
+            .expect("search_files must be present with a workspace scope");
+        assert_eq!(search.stream, "read");
+        assert!(!search.can_always());
+        assert_eq!(
+            mode_for_tool(&PermissionPolicy::default(), search),
+            PermissionMode::Allow
+        );
+    }
+
+    #[test]
+    fn delete_file_is_a_write_tool() {
+        let map = tool_map(&manifest());
+        let delete = map
+            .get("platform_delete_file")
+            .expect("delete_file must be present with a workspace scope");
+        assert_eq!(delete.stream, "write");
+        assert!(delete.can_always());
+        assert_eq!(
+            mode_for_tool(&PermissionPolicy::default(), delete),
+            PermissionMode::Ask
+        );
+        assert_eq!(
+            mode_for_tool(
+                &PermissionPolicy {
+                    write: PermissionMode::Allow,
+                    exec: PermissionMode::Ask,
+                },
+                delete
+            ),
+            PermissionMode::Allow
+        );
+    }
+
+    #[test]
+    fn edit_is_write_and_structured_reads_are_read_only() {
+        let map = tool_map(&manifest());
+        let edit = map
+            .get("platform_edit_file")
+            .expect("edit_file must be present with a workspace scope");
+        assert_eq!(edit.stream, "write");
+        assert_eq!(
+            mode_for_tool(&PermissionPolicy::default(), edit),
+            PermissionMode::Ask
+        );
+        for name in ["platform_json_get", "platform_csv_read"] {
+            let tool = map.get(name).unwrap_or_else(|| panic!("{name} must be present"));
+            assert_eq!(tool.stream, "read");
+            assert_eq!(
+                mode_for_tool(&PermissionPolicy::default(), tool),
+                PermissionMode::Allow
+            );
+        }
+    }
+
+    #[test]
     fn grant_is_bound_to_version_workspace_mode_and_binary_hash() {
         let app = manifest();
         let mut cfg = cfg();
@@ -871,4 +935,3 @@ mod tests {
         assert!(new_grant(&pending, &ctx).is_none());
     }
 }
-

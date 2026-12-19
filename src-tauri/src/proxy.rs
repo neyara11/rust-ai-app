@@ -44,7 +44,17 @@ const MAX_PACKAGE_TOOL_TIMEOUT_SECS: u64 = 7200;
 /// Results at least this large are also dumped to the artifact NDJSON.
 const DUMP_MIN_BYTES: usize = 8 * 1024;
 
-const FILE_TOOLS: &[&str] = &["list_files", "read_file", "write_file", "append_file"];
+const FILE_TOOLS: &[&str] = &[
+    "list_files",
+    "search_files",
+    "read_file",
+    "write_file",
+    "append_file",
+    "edit_file",
+    "delete_file",
+    "json_get",
+    "csv_read",
+];
 /// Platform-owned, read-only access to the app's own artifact dumps, so the
 /// agent can read a truncated tool result instead of asking the user to grep
 /// the Artifacts panel by hand.
@@ -78,14 +88,6 @@ fn env_name_ok(value: &str) -> bool {
 /// contain bearer tokens) must never be handed to package code.
 fn secret_allowed_for_package(value: &str) -> bool {
     !manifest::is_reserved_secret(value)
-}
-
-fn read_capped_file(path: &Path) -> Result<(Vec<u8>, u64)> {
-    let file = fs::File::open(path)?;
-    let total = file.metadata()?.len();
-    let mut bytes = Vec::new();
-    file.take(MAX_READ_BYTES as u64 + 1).read_to_end(&mut bytes)?;
-    Ok((bytes, total))
 }
 
 /// Guards against zip bombs and huge Word documents: `word/document.xml` is
@@ -892,12 +894,14 @@ impl Proxy {
             self.routes.insert("skill".to_string(), Route::Skill);
             tools.push(json!({
                 "name": "skill",
-                "description": "РќР°РІС‹РєРё (СЃРєРёР»С‹) РїСЂРёР»РѕР¶РµРЅРёСЏ. action=list РІРѕР·РІСЂР°С‰Р°РµС‚ СЃРїРёСЃРѕРє, action=read СЃ РёРјРµРЅРµРј РІРѕР·РІСЂР°С‰Р°РµС‚ РїРѕР»РЅС‹Р№ SKILL.md. Р—Р°РіСЂСѓР·Рё РЅСѓР¶РЅС‹Р№ СЃРєРёР» РїРµСЂРµРґ РІС‹РїРѕР»РЅРµРЅРёРµРј Р·Р°РґР°С‡Рё.",
+                "description": "Скилы (навыки) приложения. action=list возвращает список. action=read с именем name читает SKILL.md постранично: offset и limit задаются в байтах, по умолчанию 0 и 40 КиБ. Ответ содержит text, next_offset, eof и bytes; продолжай с offset=next_offset, пока eof не станет true. Загрузи и дочитай нужный скил целиком перед выполнением задачи.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "action": { "enum": ["list", "read"] },
-                        "name": { "type": "string", "description": "РРјСЏ СЃРєРёР»Р° РёР· action=list" }
+                        "name": { "type": "string", "description": "Имя скила из action=list" },
+                        "offset": { "type": "integer", "minimum": 0, "default": 0, "description": "Байтовое смещение в SKILL.md для action=read" },
+                        "limit": { "type": "integer", "minimum": 1, "maximum": 40960, "default": 40960, "description": "Размер страницы в байтах; максимум 40 КиБ, чтобы ответ не обрезался движком" }
                     },
                     "required": ["action"],
                     "additionalProperties": false
@@ -2036,6 +2040,23 @@ fn file_specs() -> Vec<Value> {
             }
         }),
         json!({
+            "name": "search_files",
+            "description": "Найти строки в текстовых файлах рабочей папки. По умолчанию query — буквальная подстрока; regex=true включает линейный синтаксис Rust regex. Возвращает совпадения path, line (с 1), column (символ с 1), text. Большие файлы читаются потоково; ограничение на размер файла отсутствует, но строки длиннее 1 МиБ пропускаются (lines_skipped), а общий бюджет сканирования — 128 МиБ на вызов. При обходе папок скрытые элементы, node_modules, target, __pycache__, бинарные файлы и символические ссылки пропускаются; явно указанный через path скрытый файл ищется. Проверяй truncated: true означает, что совпадений может быть больше или часть данных не просканирована.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "Непустая искомая строка или регулярное выражение; совпадения ищутся в пределах строки" },
+                    "regex": { "type": "boolean", "default": false, "description": "true — трактовать query как регулярное выражение Rust regex; false — искать буквальную подстроку" },
+                    "case_sensitive": { "type": "boolean", "default": true, "description": "Учитывать регистр; false включает регистронезависимый поиск" },
+                    "path": { "type": "string", "description": "Относительный путь к файлу или папке внутри рабочей папки; по умолчанию вся рабочая папка" },
+                    "file_glob": { "type": "string", "description": "Необязательный фильтр имени файла с * и ?, например *.md или report?.txt; путь не поддерживается" },
+                    "max_results": { "type": "integer", "minimum": 1, "maximum": 200, "default": 50, "description": "Максимальное число совпадающих строк" }
+                },
+                "required": ["query"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
             "name": "read_file",
             "description": "Read one page of a text file, a .docx, or an .xlsx from the workspace. For text/.docx use offset/limit in bytes and continue from next_offset while eof is false. For .xlsx pass sheet/offset/limit (rows) and continue the same way.",
             "inputSchema": {
@@ -2073,6 +2094,65 @@ fn file_specs() -> Vec<Value> {
                     "content": { "type": "string" }
                 },
                 "required": ["path", "content"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "edit_file",
+            "description": "Точечно изменить текстовый UTF-8 файл внутри рабочей папки: заменить old_string на new_string. По умолчанию old_string должен встречаться ровно один раз; replace_all=true заменяет все вхождения. Предпочитай этот инструмент полной перезаписи файла. Изменение проходит политику подтверждения записи; файл и результат ограничены 1 МиБ.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Относительный путь к существующему текстовому файлу" },
+                    "old_string": { "type": "string", "description": "Непустой точный фрагмент, который нужно заменить; учитывает пробелы и переводы строк" },
+                    "new_string": { "type": "string", "description": "Замена; пустая строка удаляет найденный фрагмент" },
+                    "replace_all": { "type": "boolean", "default": false, "description": "true — заменить все вхождения old_string; false — только единственное вхождение" }
+                },
+                "required": ["path", "old_string", "new_string"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "json_get",
+            "description": "Прочитать выбранное значение из JSON-файла рабочей папки по RFC 6901 JSON Pointer без загрузки всего документа в ответ. Для массива возвращает страницу элементов: offset (по умолчанию 0), limit (1–200, по умолчанию 50), next_offset, total_items, eof, truncated. Для объекта/скаляра верни value; если оно слишком велико, используй более точный pointer. Файл до 16 МиБ, ответ до 40 КиБ.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Относительный путь к JSON-файлу в рабочей папке" },
+                    "pointer": { "type": "string", "default": "", "description": "RFC 6901 JSON Pointer, например /items/0/name; пустое значение — весь корень" },
+                    "offset": { "type": "integer", "minimum": 0, "default": 0, "description": "Смещение в выбранном массиве; только если выбранный value — массив" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 200, "default": 50, "description": "Максимум элементов массива на страницу" }
+                },
+                "required": ["path"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "csv_read",
+            "description": "Прочитать CSV-файл рабочей папки структурированно: первая строка по умолчанию заголовок, поддерживаются кавычки, удвоенные кавычки и переводы строк внутри полей. Возвращает columns, all_columns, rows (массивы значений в порядке columns), offset, next_offset, total_rows, eof, truncated. Можно выбрать columns и страницу offset/limit (1–500, по умолчанию 50); ответ ограничен 40 КиБ, поэтому при больших ячейках вернётся меньше строк и next_offset для продолжения.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Относительный путь к CSV-файлу в рабочей папке (UTF-8, до 16 МиБ)" },
+                    "delimiter": { "type": "string", "default": ",", "description": "Один символ-разделитель, например , или ; или табуляция" },
+                    "has_header": { "type": "boolean", "default": true, "description": "false — считать первую строку данными и сгенерировать column_1, column_2…" },
+                    "columns": { "type": "array", "items": { "type": "string" }, "description": "Необязательный список имён столбцов для проекции в нужном порядке" },
+                    "offset": { "type": "integer", "minimum": 0, "default": 0, "description": "Нулевое смещение по строкам данных" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 500, "default": 50, "description": "Максимум строк данных на страницу" }
+                },
+                "required": ["path"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "delete_file",
+            "description": "Удалить один обычный файл внутри рабочей папки. Операция необратима и проходит через политику подтверждения записи. Каталоги и символические ссылки не удаляются; абсолютные пути и выход за рабочую папку запрещены.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Относительный путь к удаляемому файлу внутри рабочей папки" }
+                },
+                "required": ["path"],
                 "additionalProperties": false
             }
         }),
@@ -2398,13 +2478,17 @@ fn skill_call(app: &Manifest, package_dir: &Path, args: &Value) -> Result<Value>
             if !path.is_file() {
                 return msg(format!("skill '{name}' not found"));
             }
-            let (bytes, total) = read_capped_file(&path)?;
-            let truncated = bytes.len() > MAX_READ_BYTES;
-            let text = utf8_prefix(&bytes, MAX_READ_BYTES)?;
+            let (offset, limit) = page_offset_limit(args);
+            let limit = limit.min(READ_PAGE_DEFAULT);
+            let (window, total) = read_text_window(&path, offset, limit)?;
+            let (text, next_offset) = utf8_page(&window, offset, total, limit)?;
             Ok(json!({
                 "name": name,
                 "text": text,
-                "truncated": truncated,
+                "offset": offset,
+                "next_offset": next_offset,
+                "eof": next_offset >= total,
+                "truncated": next_offset < total,
                 "bytes": total
             }))
         }
@@ -2446,6 +2530,70 @@ fn file_call(workspace: &Path, name: &str, args: &Value) -> Result<Value> {
                     .cmp(b["name"].as_str().unwrap_or(""))
             });
             Ok(json!({ "path": raw, "entries": entries }))
+        }
+        "search_files" => {
+            let query = text_arg(args, "query")?;
+            let regex = match args.get("regex") {
+                None => false,
+                Some(Value::Bool(value)) => *value,
+                Some(_) => return msg("regex must be a boolean"),
+            };
+            let case_sensitive = match args.get("case_sensitive") {
+                None => true,
+                Some(Value::Bool(value)) => *value,
+                Some(_) => return msg("case_sensitive must be a boolean"),
+            };
+            let raw_path = match args.get("path") {
+                None => ".",
+                Some(Value::String(value)) => value.as_str(),
+                Some(_) => return msg("path must be a string"),
+            };
+            let file_glob = match args.get("file_glob") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(value)) => Some(value.as_str()),
+                Some(_) => return msg("file_glob must be a string"),
+            };
+            let max_results = match args.get("max_results") {
+                None => crate::workspace_search::DEFAULT_RESULTS,
+                Some(value) => match value.as_u64() {
+                    Some(count)
+                        if (1..=crate::workspace_search::MAX_RESULTS as u64).contains(&count) =>
+                    {
+                        count as usize
+                    }
+                    _ => {
+                        return msg(format!(
+                            "max_results must be an integer between 1 and {}",
+                            crate::workspace_search::MAX_RESULTS
+                        ))
+                    }
+                },
+            };
+            let target = resolve_path(workspace, raw_path, false)?;
+            let metadata = fs::metadata(&target)?;
+            if !metadata.is_file() && !metadata.is_dir() {
+                return msg("path is neither a file nor a directory");
+            }
+            let request = crate::workspace_search::SearchRequest {
+                query,
+                regex,
+                case_sensitive,
+                file_glob,
+                max_results,
+            };
+            let outcome = crate::workspace_search::search(workspace, &target, &request)?;
+            Ok(json!({
+                "query": query,
+                "path": raw_path,
+                "regex": regex,
+                "case_sensitive": case_sensitive,
+                "matches": outcome.matches,
+                "truncated": outcome.truncated,
+                "files_scanned": outcome.files_scanned,
+                "files_skipped": outcome.files_skipped,
+                "lines_skipped": outcome.lines_skipped,
+                "bytes_scanned": outcome.bytes_scanned
+            }))
         }
         "read_file" => {
             let raw = text_arg(args, "path")?;
@@ -2557,6 +2705,102 @@ fn file_call(workspace: &Path, name: &str, args: &Value) -> Result<Value> {
                 .open(&path)?;
             file.write_all(content.as_bytes())?;
             Ok(json!({ "path": raw, "bytes": content.len() }))
+        }
+        "edit_file" => {
+            let raw = text_arg(args, "path")?;
+            let old_string = text_arg(args, "old_string")?;
+            let new_string = text_arg(args, "new_string")?;
+            let replace_all = match args.get("replace_all") {
+                None => false,
+                Some(Value::Bool(value)) => *value,
+                Some(_) => return msg("replace_all must be a boolean"),
+            };
+            if old_string.is_empty() {
+                return msg("old_string must not be empty");
+            }
+            let path = resolve_path(workspace, raw, false)?;
+            if !path.is_file() {
+                return msg(format!("not a file: {}", path.display()));
+            }
+            let metadata = fs::metadata(&path)?;
+            if metadata.len() > MAX_WRITE_BYTES as u64 {
+                return msg(format!(
+                    "file is too large to edit ({} bytes, limit {} bytes); use search_files and a smaller file",
+                    metadata.len(),
+                    MAX_WRITE_BYTES
+                ));
+            }
+            let original = fs::read_to_string(&path)
+                .map_err(|_| Error::Msg("file is not UTF-8 text".to_string()))?;
+            if original.contains('\0') {
+                return msg("file is binary or contains NUL bytes");
+            }
+            let occurrences = original.matches(old_string).count();
+            if occurrences == 0 {
+                return msg("old_string was not found in the file");
+            }
+            if !replace_all && occurrences > 1 {
+                return msg(format!(
+                    "old_string occurs {occurrences} times; provide a longer unique fragment or set replace_all: true"
+                ));
+            }
+            let replacements = if replace_all { occurrences } else { 1 };
+            let updated = if replace_all {
+                original.replace(old_string, new_string)
+            } else {
+                original.replacen(old_string, new_string, 1)
+            };
+            if updated.len() > MAX_WRITE_BYTES {
+                return msg(format!(
+                    "edited content is too large ({} bytes, limit {} bytes)",
+                    updated.len(),
+                    MAX_WRITE_BYTES
+                ));
+            }
+            let changed = updated != original;
+            if changed {
+                fs::write(&path, updated.as_bytes())?;
+            }
+            Ok(json!({
+                "path": raw,
+                "replacements": replacements,
+                "changed": changed,
+                "bytes": updated.len()
+            }))
+        }
+        "json_get" => {
+            let raw = text_arg(args, "path")?;
+            let path = resolve_path(workspace, raw, false)?;
+            if !path.is_file() {
+                return msg(format!("not a file: {}", path.display()));
+            }
+            crate::structured::json_get(&path, raw, args)
+        }
+        "csv_read" => {
+            let raw = text_arg(args, "path")?;
+            let path = resolve_path(workspace, raw, false)?;
+            if !path.is_file() {
+                return msg(format!("not a file: {}", path.display()));
+            }
+            crate::structured::csv_read(&path, raw, args)
+        }
+        "delete_file" => {
+            let raw = text_arg(args, "path")?;
+            let trimmed = raw.trim();
+            let path = resolve_path(workspace, trimmed, false)?;
+            let candidate = fs::canonicalize(workspace)?.join(trimmed);
+            if fs::symlink_metadata(&candidate)?.file_type().is_symlink() {
+                return msg("refusing to delete a symbolic link");
+            }
+            let metadata = fs::metadata(&path)?;
+            if metadata.is_dir() {
+                return msg("delete_file removes files only, not directories");
+            }
+            if !metadata.is_file() {
+                return msg("delete_file removes regular files only");
+            }
+            fs::remove_file(&path)?;
+            Ok(json!({ "path": raw, "deleted": true }))
         }
         _ => msg(format!("unknown file tool {name}")),
     }
@@ -2760,8 +3004,13 @@ mod tests {
         let names = gateway_tool_names(&test_manifest(), &empty, false);
         assert!(names.contains(&"ctx_search".to_string()));
         assert!(!names.contains(&"ctx_dump".to_string()));
+        assert!(names.contains(&"search_files".to_string()));
         assert!(names.contains(&"read_file".to_string()));
         assert!(names.contains(&"write_file".to_string()));
+        assert!(names.contains(&"edit_file".to_string()));
+        assert!(names.contains(&"delete_file".to_string()));
+        assert!(names.contains(&"json_get".to_string()));
+        assert!(names.contains(&"csv_read".to_string()));
         assert!(names.contains(&"artifact_read".to_string()));
         assert!(names.contains(&"artifact_search".to_string()));
         assert!(names.contains(&"calculate".to_string()));
@@ -2769,7 +3018,12 @@ mod tests {
         let mut app = test_manifest();
         app.capabilities.file_scopes.clear();
         let names = gateway_tool_names(&app, &empty, false);
+        assert!(!names.contains(&"search_files".to_string()));
         assert!(!names.contains(&"read_file".to_string()));
+        assert!(!names.contains(&"edit_file".to_string()));
+        assert!(!names.contains(&"delete_file".to_string()));
+        assert!(!names.contains(&"json_get".to_string()));
+        assert!(!names.contains(&"csv_read".to_string()));
         // Dumps are the app's own output, so they stay available without files.
         assert!(names.contains(&"artifact_read".to_string()));
         assert!(names.contains(&"calculate".to_string()));
@@ -2834,10 +3088,62 @@ mod tests {
 
         let read = skill_call(&app, &dir, &json!({ "action": "read", "name": "beta" })).unwrap();
         assert!(read["text"].as_str().unwrap().contains("Beta body"));
+        assert_eq!(read["offset"], 0);
+        assert_eq!(read["eof"], true);
+        assert_eq!(read["truncated"], false);
+        assert_eq!(read["next_offset"], read["bytes"]);
         assert!(skill_call(&app, &dir, &json!({ "action": "read", "name": "evil" })).is_err());
         assert!(skill_call(&app, &dir, &json!({ "action": "read", "name": "../x" })).is_err());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn large_skill_is_read_in_untruncated_pages() {
+        let dir = temp_workspace("skill-pages");
+        fs::create_dir_all(dir.join("skills/large")).unwrap();
+        let body = format!("{}\nEND\n", "0123456789abcdef".repeat(6000));
+        fs::write(dir.join("skills/large/SKILL.md"), &body).unwrap();
+        let mut app = test_manifest();
+        app.hashes.insert(
+            "skills/large/SKILL.md".to_string(),
+            "sha256:large".to_string(),
+        );
+
+        let first = skill_call(
+            &app,
+            &dir,
+            &json!({ "action": "read", "name": "large", "limit": MAX_READ_BYTES }),
+        )
+        .unwrap();
+        assert_eq!(first["offset"], 0);
+        assert_eq!(first["text"].as_str().unwrap().len(), READ_PAGE_DEFAULT);
+        assert_eq!(first["next_offset"], READ_PAGE_DEFAULT);
+        assert_eq!(first["eof"], false);
+        assert_eq!(first["truncated"], true);
+        assert_eq!(first["bytes"], body.len() as u64);
+
+        let mut collected = first["text"].as_str().unwrap().to_string();
+        let mut offset = first["next_offset"].as_u64().unwrap();
+        let mut pages = 1;
+        loop {
+            let page =
+                skill_call(&app, &dir, &json!({ "action": "read", "name": "large", "offset": offset }))
+                    .unwrap();
+            let text = page["text"].as_str().unwrap();
+            assert!(text.len() <= READ_PAGE_DEFAULT);
+            collected.push_str(text);
+            pages += 1;
+            if page["eof"].as_bool().unwrap() {
+                assert_eq!(page["truncated"], false);
+                break;
+            }
+            offset = page["next_offset"].as_u64().unwrap();
+            assert!(pages < 10, "pagination did not converge");
+        }
+        assert_eq!(collected, body);
+        assert_eq!(pages, 3);
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -3110,6 +3416,237 @@ mod tests {
         assert_eq!(read["text"], "hello world");
         let listed = file_call(&root, "list_files", &json!({ "path": "docs" })).unwrap();
         assert_eq!(listed["entries"][0]["name"], "a.md");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn delete_file_removes_only_regular_files_in_workspace() {
+        let root = temp_workspace("delete");
+        fs::write(root.join("remove.txt"), "delete me").unwrap();
+        fs::create_dir(root.join("folder")).unwrap();
+
+        let deleted = file_call(
+            &root,
+            "delete_file",
+            &json!({ "path": "remove.txt" }),
+        )
+        .unwrap();
+        assert_eq!(deleted["deleted"], true);
+        assert!(!root.join("remove.txt").exists());
+
+        assert!(file_call(
+            &root,
+            "delete_file",
+            &json!({ "path": "remove.txt" })
+        )
+        .is_err());
+        assert!(file_call(&root, "delete_file", &json!({ "path": "folder" })).is_err());
+        assert!(root.join("folder").is_dir());
+        assert!(file_call(
+            &root,
+            "delete_file",
+            &json!({ "path": "../outside.txt" })
+        )
+        .is_err());
+        assert!(file_call(&root, "delete_file", &json!({})).is_err());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn edit_file_requires_a_unique_match_unless_replace_all_is_set() {
+        let root = temp_workspace("edit");
+        fs::write(root.join("notes.txt"), "alpha beta alpha\nsecond line\n").unwrap();
+        fs::write(root.join("binary.dat"), b"alpha\0binary").unwrap();
+
+        let ambiguous = file_call(
+            &root,
+            "edit_file",
+            &json!({ "path": "notes.txt", "old_string": "alpha", "new_string": "A" }),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(ambiguous.contains("occurs 2 times"));
+        assert_eq!(
+            fs::read_to_string(root.join("notes.txt")).unwrap(),
+            "alpha beta alpha\nsecond line\n"
+        );
+
+        let unique = file_call(
+            &root,
+            "edit_file",
+            &json!({ "path": "notes.txt", "old_string": "beta", "new_string": "gamma" }),
+        )
+        .unwrap();
+        assert_eq!(unique["replacements"], 1);
+        assert_eq!(unique["changed"], true);
+        assert_eq!(
+            fs::read_to_string(root.join("notes.txt")).unwrap(),
+            "alpha gamma alpha\nsecond line\n"
+        );
+
+        let all = file_call(
+            &root,
+            "edit_file",
+            &json!({
+                "path": "notes.txt",
+                "old_string": "alpha",
+                "new_string": "A",
+                "replace_all": true
+            }),
+        )
+        .unwrap();
+        assert_eq!(all["replacements"], 2);
+        assert_eq!(
+            fs::read_to_string(root.join("notes.txt")).unwrap(),
+            "A gamma A\nsecond line\n"
+        );
+
+        let deleted_fragment = file_call(
+            &root,
+            "edit_file",
+            &json!({ "path": "notes.txt", "old_string": "\nsecond line", "new_string": "" }),
+        )
+        .unwrap();
+        assert_eq!(deleted_fragment["changed"], true);
+        assert_eq!(
+            fs::read_to_string(root.join("notes.txt")).unwrap(),
+            "A gamma A\n"
+        );
+        for args in [
+            json!({ "path": "notes.txt", "old_string": "", "new_string": "x" }),
+            json!({ "path": "notes.txt", "old_string": "missing", "new_string": "x" }),
+            json!({ "path": "notes.txt", "old_string": "A", "new_string": "x", "replace_all": "yes" }),
+            json!({ "path": "binary.dat", "old_string": "alpha", "new_string": "x" }),
+            json!({ "path": "../outside.txt", "old_string": "a", "new_string": "b" }),
+            json!({ "path": "notes.txt", "old_string": "A" }),
+        ] {
+            assert!(file_call(&root, "edit_file", &args).is_err(), "{args}");
+        }
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn structured_file_tools_read_json_and_csv_inside_workspace() {
+        let root = temp_workspace("structured");
+        fs::write(
+            root.join("data.json"),
+            r#"{"meta":{"name":"demo"},"items":[10,20,30]}"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("people.csv"),
+            "name,city\nAlice,Paris\nBob,London\n",
+        )
+        .unwrap();
+
+        let json_page = file_call(
+            &root,
+            "json_get",
+            &json!({ "path": "data.json", "pointer": "/items", "offset": 1, "limit": 1 }),
+        )
+        .unwrap();
+        assert_eq!(json_page["value"], json!([20]));
+        assert_eq!(json_page["next_offset"], 2);
+        assert_eq!(json_page["eof"], false);
+        assert_eq!(json_page["truncated"], true);
+
+        let csv_page = file_call(
+            &root,
+            "csv_read",
+            &json!({ "path": "people.csv", "columns": ["city"], "offset": 0, "limit": 1 }),
+        )
+        .unwrap();
+        assert_eq!(csv_page["columns"], json!(["city"]));
+        assert_eq!(csv_page["rows"], json!([["Paris"]]));
+        assert_eq!(csv_page["next_offset"], 1);
+        assert_eq!(csv_page["eof"], false);
+
+        for (tool, args) in [
+            ("json_get", json!({ "path": "../data.json" })),
+            ("csv_read", json!({ "path": "../people.csv" })),
+            ("json_get", json!({ "path": "people.csv", "pointer": "/x" })),
+            ("csv_read", json!({ "path": "data.json", "columns": ["missing"] })),
+        ] {
+            assert!(file_call(&root, tool, &args).is_err(), "{tool}: {args}");
+        }
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn file_search_is_literal_regex_filtered_and_bounded() {
+        let root = temp_workspace("search");
+        fs::create_dir_all(root.join("docs")).unwrap();
+        fs::write(root.join("docs/a.md"), "alpha beta\nGamma alpha\n").unwrap();
+        fs::write(root.join("docs/notes.txt"), "no match here\n").unwrap();
+        fs::write(root.join("docs/binary.dat"), b"alpha\0binary").unwrap();
+
+        let found = file_call(&root, "search_files", &json!({ "query": "alpha" })).unwrap();
+        assert_eq!(found["matches"].as_array().unwrap().len(), 2);
+        assert_eq!(found["matches"][0]["path"], "docs/a.md");
+        assert_eq!(found["matches"][0]["line"], 1);
+        assert_eq!(found["matches"][0]["column"], 1);
+        assert_eq!(found["matches"][0]["text"], "alpha beta");
+        assert_eq!(found["matches"][1]["line"], 2);
+        assert_eq!(found["matches"][1]["column"], 7);
+        assert_eq!(found["truncated"], false);
+        assert_eq!(found["files_scanned"], 2);
+        assert_eq!(found["files_skipped"], 1);
+        assert_eq!(found["lines_skipped"], 0);
+        assert!(found["bytes_scanned"].as_u64().unwrap() > 0);
+
+        let insensitive = file_call(
+            &root,
+            "search_files",
+            &json!({ "query": "gamma", "case_sensitive": false }),
+        )
+        .unwrap();
+        assert_eq!(insensitive["matches"].as_array().unwrap().len(), 1);
+        assert_eq!(insensitive["matches"][0]["text"], "Gamma alpha");
+
+        let regex = file_call(
+            &root,
+            "search_files",
+            &json!({ "query": "alpha$", "regex": true }),
+        )
+        .unwrap();
+        assert_eq!(regex["matches"].as_array().unwrap().len(), 1);
+        assert_eq!(regex["matches"][0]["line"], 2);
+
+        let filtered = file_call(
+            &root,
+            "search_files",
+            &json!({
+                "query": "a",
+                "path": "docs",
+                "file_glob": "*.md",
+                "max_results": 1
+            }),
+        )
+        .unwrap();
+        assert_eq!(filtered["matches"].as_array().unwrap().len(), 1);
+        assert_eq!(filtered["truncated"], true);
+        let excluded = file_call(
+            &root,
+            "search_files",
+            &json!({ "query": "alpha", "file_glob": "*.txt" }),
+        )
+        .unwrap();
+        assert_eq!(excluded["matches"].as_array().unwrap().len(), 0);
+
+        for args in [
+            json!({}),
+            json!({ "query": "" }),
+            json!({ "query": "(", "regex": true }),
+            json!({ "query": "alpha", "regex": "yes" }),
+            json!({ "query": "alpha", "case_sensitive": "no" }),
+            json!({ "query": "alpha", "path": "../outside" }),
+            json!({ "query": "alpha", "path": 42 }),
+            json!({ "query": "alpha", "file_glob": "docs/*.md" }),
+            json!({ "query": "alpha", "max_results": 0 }),
+            json!({ "query": "alpha", "max_results": 201 }),
+        ] {
+            assert!(file_call(&root, "search_files", &args).is_err(), "{args}");
+        }
         let _ = fs::remove_dir_all(root);
     }
 

@@ -78,6 +78,8 @@ flowchart TB
 | Артефакты | крупный вывод tools, дампы сессий, read-only инструменты | `artifacts.rs` |
 | Память | факты в скоупе «приложение + рабочая папка» | `memory.rs` |
 | Калькулятор | безопасный разбор и вычисление выражений модели без побочных эффектов | `calculator.rs` |
+| Поиск по workspace | ограниченный поиск по текстовым файлам в процессе, без внешнего ripgrep | `workspace_search.rs` |
+| Структурированное чтение | JSON Pointer и постраничный CSV без загрузки файла целиком в ответ | `structured.rs` |
 | Пакетирование | `eco-pack build/validate/sign`, импорт, проверка манифеста | `pack.rs`, `tools/pack/` |
 | CLI | `--install`, `--verify`, `--revoke`, `--mcp-proxy`, диагностика | `src-tauri/src/main.rs` |
 
@@ -179,6 +181,9 @@ sequenceDiagram
   `platform_artifact_*`;
 - в MCP добавляются `X-Agent-Id`, `X-Agent-Version`, `X-Agent-Token-Id`, `X-User`,
   `X-Request-Id`;
+- к каждому исходящему запросу модели добавляется актуальная метка
+  `[platform-time: <ISO-8601 со смещением>, <день недели>]`; это контекст запроса,
+  а не отдельный инструмент;
 - read-инструменты (включая всегда доступный `platform_calculate`) доступны без
   подтверждения, write/exec — по политике `ask`.
 
@@ -228,7 +233,9 @@ sequenceDiagram
   `docs/AI_AGENT_REQUIREMENTS_RESPONSE.md`, п. 3.a).
 - **Скилы фильтруются по манифесту.** Читаются только
   `skills/<name>/SKILL.md`, покрытые `manifest.hashes`; добавленный после установки
-  файл игнорируется (исправлено 2026-12-09, `HANDOFF.md` §10).
+  файл игнорируется (исправлено 2026-12-09, `HANDOFF.md` §10). `platform_skill`
+  отдаёт `SKILL.md` страницами по 40 КиБ с `next_offset`/`eof`, чтобы текст не
+  обрезался лимитом вывода движка.
 - **Нет hook-API** (`before_tool_call` и т.п.); есть только точка контроля proxy.
 - **Аудит — метаданные**, без request/response LLM и аргументов tools; экспорта в
   Observability нет.
