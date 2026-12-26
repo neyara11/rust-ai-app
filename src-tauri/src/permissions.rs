@@ -302,9 +302,13 @@ pub fn tool_map_with_memory(app: &Manifest, memory_enabled: bool) -> BTreeMap<St
             ("write_file", "write"),
             ("append_file", "write"),
             ("edit_file", "write"),
+            ("copy_file", "write"),
             ("delete_file", "write"),
             ("json_get", "read"),
             ("csv_read", "read"),
+            ("zip_list", "read"),
+            ("zip_read", "read"),
+            ("markdown_to_docx", "write"),
         ] {
             insert_tool(
                 &mut map,
@@ -814,7 +818,12 @@ mod tests {
             mode_for_tool(&PermissionPolicy::default(), edit),
             PermissionMode::Ask
         );
-        for name in ["platform_json_get", "platform_csv_read"] {
+        for name in [
+            "platform_json_get",
+            "platform_csv_read",
+            "platform_zip_list",
+            "platform_zip_read",
+        ] {
             let tool = map.get(name).unwrap_or_else(|| panic!("{name} must be present"));
             assert_eq!(tool.stream, "read");
             assert_eq!(
@@ -822,6 +831,30 @@ mod tests {
                 PermissionMode::Allow
             );
         }
+    }
+
+    #[test]
+    fn copy_and_markdown_docx_are_platform_write_tools_but_package_export_stays_distinct() {
+        let map = tool_map(&manifest());
+        for name in ["platform_copy_file", "platform_markdown_to_docx"] {
+            let tool = map.get(name).unwrap_or_else(|| panic!("{name} must be present"));
+            assert_eq!(tool.stream, "write");
+            assert!(!tool.package_exec);
+            assert!(tool.can_always());
+            assert_eq!(
+                mode_for_tool(&PermissionPolicy::default(), tool),
+                PermissionMode::Ask
+            );
+        }
+        let package = map
+            .get("platform_docx_export")
+            .expect("package docx_export remains exposed under its own name");
+        assert!(package.package_exec);
+        assert_eq!(package.bin.as_deref(), Some("bin/docx-export.exe"));
+        assert_ne!(
+            map.get("platform_markdown_to_docx").unwrap().action,
+            package.action
+        );
     }
 
     #[test]

@@ -30,6 +30,229 @@ fn read_text(path: &Path) -> Result<String> {
     Ok(text.strip_prefix('\u{feff}').unwrap_or(&text).to_string())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TextEncoding {
+    Utf8,
+    Utf16Le,
+    Utf16Be,
+    Windows1251,
+    Windows1252,
+    Cp866,
+}
+
+impl TextEncoding {
+    fn label(self) -> &'static str {
+        match self {
+            TextEncoding::Utf8 => "utf-8",
+            TextEncoding::Utf16Le => "utf-16le",
+            TextEncoding::Utf16Be => "utf-16be",
+            TextEncoding::Windows1251 => "windows-1251",
+            TextEncoding::Windows1252 => "windows-1252",
+            TextEncoding::Cp866 => "cp866",
+        }
+    }
+
+    fn parse(raw: &str) -> Result<Option<Self>> {
+        let normalized = raw.trim().to_ascii_lowercase().replace('_', "-");
+        match normalized.as_str() {
+            "auto" => Ok(None),
+            "utf-8" | "utf8" => Ok(Some(TextEncoding::Utf8)),
+            "utf-16le" | "utf16le" | "utf-16-le" => Ok(Some(TextEncoding::Utf16Le)),
+            "utf-16be" | "utf16be" | "utf-16-be" => Ok(Some(TextEncoding::Utf16Be)),
+            "windows-1251" | "windows1251" | "cp1251" | "win1251" => {
+                Ok(Some(TextEncoding::Windows1251))
+            }
+            "windows-1252" | "windows1252" | "cp1252" | "win1252" => {
+                Ok(Some(TextEncoding::Windows1252))
+            }
+            "cp866" | "ibm866" | "866" | "oem866" => Ok(Some(TextEncoding::Cp866)),
+            _ => msg(format!(
+                "unsupported encoding '{raw}'; supported: auto, utf-8, utf-16le, utf-16be, windows-1251, windows-1252, cp866"
+            )),
+        }
+    }
+}
+
+struct DecodedText {
+    text: String,
+    encoding: &'static str,
+    auto: bool,
+    source: &'static str,
+    warning: Option<&'static str>,
+}
+
+fn decode_utf16(bytes: &[u8], little_endian: bool, label: &str) -> Result<String> {
+    if bytes.len() % 2 != 0 {
+        return msg(format!("input is not valid {label}: odd byte length"));
+    }
+    let units: Vec<u16> = bytes
+        .chunks_exact(2)
+        .map(|pair| {
+            if little_endian {
+                u16::from_le_bytes([pair[0], pair[1]])
+            } else {
+                u16::from_be_bytes([pair[0], pair[1]])
+            }
+        })
+        .collect();
+    String::from_utf16(&units)
+        .map_err(|_| Error::Msg(format!("input is not valid {label}: unpaired surrogate")))
+}
+
+#[cfg(windows)]
+fn decode_codepage(bytes: &[u8], codepage: u32, label: &str) -> Result<String> {
+    use windows_sys::Win32::Globalization::{MultiByteToWideChar, MB_ERR_INVALID_CHARS};
+    if bytes.is_empty() {
+        return Ok(String::new());
+    }
+    let length = i32::try_from(bytes.len())
+        .map_err(|_| Error::Msg(format!("input is too large to decode as {label}")))?;
+    let flags = MB_ERR_INVALID_CHARS;
+    let required = unsafe {
+        MultiByteToWideChar(
+            codepage,
+            flags,
+            bytes.as_ptr(),
+            length,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if required <= 0 {
+        return msg(format!("input is not valid {label} text"));
+    }
+    let mut wide = vec![0u16; required as usize];
+    let written = unsafe {
+        MultiByteToWideChar(
+            codepage,
+            flags,
+            bytes.as_ptr(),
+            length,
+            wide.as_mut_ptr(),
+            required,
+        )
+    };
+    if written <= 0 {
+        return msg(format!("input is not valid {label} text"));
+    }
+    wide.truncate(written as usize);
+    String::from_utf16(&wide)
+        .map_err(|_| Error::Msg(format!("input is not valid {label} text")))
+}
+
+#[cfg(not(windows))]
+fn decode_codepage(_bytes: &[u8], _codepage: u32, label: &str) -> Result<String> {
+    msg(format!(
+        "decoding {label} requires Windows codepage support"
+    ))
+}
+
+fn decode_explicit(bytes: &[u8], encoding: TextEncoding) -> Result<String> {
+    match encoding {
+        TextEncoding::Utf8 => {
+            let bytes = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes);
+            String::from_utf8(bytes.to_vec())
+                .map_err(|_| Error::Msg("input is not valid utf-8 text".to_string()))
+        }
+        TextEncoding::Utf16Le => {
+            let bytes = bytes.strip_prefix(&[0xff, 0xfe]).unwrap_or(bytes);
+            decode_utf16(bytes, true, "utf-16le")
+        }
+        TextEncoding::Utf16Be => {
+            let bytes = bytes.strip_prefix(&[0xfe, 0xff]).unwrap_or(bytes);
+            decode_utf16(bytes, false, "utf-16be")
+        }
+        TextEncoding::Windows1251 => decode_codepage(bytes, 1251, "windows-1251"),
+        TextEncoding::Windows1252 => decode_codepage(bytes, 1252, "windows-1252"),
+        TextEncoding::Cp866 => decode_codepage(bytes, 866, "cp866"),
+    }
+}
+
+fn decode_auto(bytes: &[u8]) -> Result<DecodedText> {
+    if let Some(rest) = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]) {
+        let text = String::from_utf8(rest.to_vec())
+            .map_err(|_| Error::Msg("input has a UTF-8 BOM but is not valid UTF-8".to_string()))?;
+        return Ok(DecodedText {
+            text,
+            encoding: "utf-8",
+            auto: true,
+            source: "bom",
+            warning: None,
+        });
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xff, 0xfe]) {
+        return Ok(DecodedText {
+            text: decode_utf16(rest, true, "utf-16le")?,
+            encoding: "utf-16le",
+            auto: true,
+            source: "bom",
+            warning: None,
+        });
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xfe, 0xff]) {
+        return Ok(DecodedText {
+            text: decode_utf16(rest, false, "utf-16be")?,
+            encoding: "utf-16be",
+            auto: true,
+            source: "bom",
+            warning: None,
+        });
+    }
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        return Ok(DecodedText {
+            text: text.to_string(),
+            encoding: "utf-8",
+            auto: true,
+            source: "utf-8",
+            warning: None,
+        });
+    }
+    match decode_codepage(bytes, 1251, "windows-1251") {
+        Ok(text) => Ok(DecodedText {
+            text,
+            encoding: "windows-1251",
+            auto: true,
+            source: "fallback",
+            warning: Some(
+                "кодировка не указана: автоматически выбрана windows-1251; если файл в другой кодировке (например, cp866 или windows-1252), передай encoding явно",
+            ),
+        }),
+        Err(_) => msg(
+            "file is not valid UTF-8 and could not be decoded as windows-1251; pass encoding explicitly (supported: utf-8, utf-16le, utf-16be, windows-1251, windows-1252, cp866)",
+        ),
+    }
+}
+
+fn read_csv_text(path: &Path, args: &Value) -> Result<DecodedText> {
+    let requested = match args.get("encoding") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(value)) => TextEncoding::parse(value)?,
+        Some(_) => return msg("encoding must be a string"),
+    };
+    let metadata = fs::metadata(path)?;
+    if metadata.len() > MAX_FILE_BYTES {
+        return msg(format!(
+            "file is too large for structured reading ({} bytes, limit {MAX_FILE_BYTES})",
+            metadata.len()
+        ));
+    }
+    let bytes = fs::read(path)?;
+    let mut decoded = match requested {
+        Some(encoding) => DecodedText {
+            text: decode_explicit(&bytes, encoding)?,
+            encoding: encoding.label(),
+            auto: false,
+            source: "explicit",
+            warning: None,
+        },
+        None => decode_auto(&bytes)?,
+    };
+    if decoded.text.starts_with('\u{feff}') {
+        decoded.text = decoded.text.trim_start_matches('\u{feff}').to_string();
+    }
+    Ok(decoded)
+}
+
 fn compact_len(value: &Value) -> usize {
     serde_json::to_string(value)
         .map(|text| text.len())
@@ -243,6 +466,10 @@ struct CsvPageContext<'a> {
     offset: usize,
     limit: usize,
     total_rows: usize,
+    encoding: &'a str,
+    encoding_auto: bool,
+    encoding_source: &'a str,
+    warning: Option<&'a str>,
 }
 
 fn csv_response(context: &CsvPageContext<'_>, rows: &[Vec<String>]) -> Value {
@@ -254,11 +481,18 @@ fn csv_response(context: &CsvPageContext<'_>, rows: &[Vec<String>]) -> Value {
         offset,
         limit,
         total_rows,
+        encoding,
+        encoding_auto,
+        encoding_source,
+        warning,
     } = context;
     let next_offset = offset + rows.len();
-    json!({
+    let mut response = json!({
         "path": raw_path,
         "delimiter": delimiter.to_string(),
+        "encoding": encoding,
+        "encoding_auto": encoding_auto,
+        "encoding_source": encoding_source,
         "columns": columns,
         "all_columns": all_columns,
         "offset": offset,
@@ -268,10 +502,14 @@ fn csv_response(context: &CsvPageContext<'_>, rows: &[Vec<String>]) -> Value {
         "eof": next_offset >= *total_rows,
         "truncated": next_offset < *total_rows,
         "rows": rows
-    })
+    });
+    if let Some(warning) = warning {
+        response["warning"] = json!(warning);
+    }
+    response
 }
 
-/// Reads a bounded row page from a UTF-8 CSV, optionally projecting columns.
+/// Reads a bounded row page from a CSV in UTF-8, UTF-16 or an office codepage.
 pub fn csv_read(path: &Path, raw_path: &str, args: &Value) -> Result<Value> {
     let delimiter = match args.get("delimiter") {
         None | Some(Value::Null) => ',',
@@ -287,8 +525,8 @@ pub fn csv_read(path: &Path, raw_path: &str, args: &Value) -> Result<Value> {
     let has_header = optional_bool(args, "has_header", true)?;
     let offset = optional_usize(args, "offset", 0, 0, usize::MAX)?;
     let limit = optional_usize(args, "limit", DEFAULT_CSV_ROWS, 1, MAX_CSV_ROWS)?;
-    let text = read_text(path)?;
-    let mut rows = parse_csv(&text, delimiter)?;
+    let decoded = read_csv_text(path, args)?;
+    let mut rows = parse_csv(&decoded.text, delimiter)?;
     if rows.is_empty() {
         return msg("CSV is empty");
     }
@@ -358,6 +596,10 @@ pub fn csv_read(path: &Path, raw_path: &str, args: &Value) -> Result<Value> {
         offset,
         limit,
         total_rows,
+        encoding: decoded.encoding,
+        encoding_auto: decoded.auto,
+        encoding_source: decoded.source,
+        warning: decoded.warning,
     };
     let end = (offset + limit).min(total_rows);
     let mut emitted: Vec<Vec<String>> = Vec::new();
@@ -511,5 +753,142 @@ mod tests {
         assert!(csv_read(&bad_path, "bad.csv", &json!({})).is_err());
         let _ = fs::remove_dir_all(root);
         let _ = fs::remove_dir_all(bad_root);
+    }
+
+    #[test]
+    fn csv_reads_windows1251_with_semicolon_and_comma_and_reports_encoding() {
+        let cp1251: [u8; 38] = [
+            200, 236, 255, 59, 195, 238, 240, 238, 228, 13, 10, 200, 226, 224, 237, 59, 204, 238,
+            241, 234, 226, 224, 13, 10, 207, 184, 242, 240, 59, 202, 224, 231, 224, 237, 252, 13,
+            10, 0,
+        ];
+        let bytes = &cp1251[..37];
+        let (root, path) = temp_file("csv-1251", "report.csv", bytes);
+        let auto = csv_read(
+            &path,
+            "report.csv",
+            &json!({"delimiter":";","offset":1,"limit":1}),
+        )
+        .unwrap();
+        assert_eq!(auto["encoding"], "windows-1251");
+        assert_eq!(auto["encoding_auto"], true);
+        assert_eq!(auto["encoding_source"], "fallback");
+        assert!(auto["warning"].as_str().unwrap().contains("windows-1251"));
+        assert_eq!(auto["columns"], json!(["Имя", "Город"]));
+        assert_eq!(auto["rows"], json!([["Пётр", "Казань"]]));
+        assert_eq!(auto["total_rows"], 2);
+        assert_eq!(auto["next_offset"], 2);
+        assert_eq!(auto["eof"], true);
+        assert_eq!(fs::read(&path).unwrap(), bytes, "source file bytes must not change");
+
+        let explicit = csv_read(
+            &path,
+            "report.csv",
+            &json!({"delimiter":";","encoding":"windows-1251"}),
+        )
+        .unwrap();
+        assert_eq!(explicit["encoding"], "windows-1251");
+        assert_eq!(explicit["encoding_auto"], false);
+        assert_eq!(explicit["encoding_source"], "explicit");
+        assert!(explicit.get("warning").is_none());
+        assert_eq!(
+            explicit["rows"],
+            json!([["Иван", "Москва"], ["Пётр", "Казань"]])
+        );
+
+        let comma: [u8; 36] = [
+            227, 238, 240, 238, 228, 44, 237, 224, 241, 229, 235, 229, 237, 232, 229, 13, 10, 204,
+            238, 241, 234, 226, 224, 44, 49, 51, 48, 48, 48, 48, 48, 48, 13, 10, 0, 0,
+        ];
+        let comma = &comma[..34];
+        fs::write(&path, comma).unwrap();
+        let page = csv_read(&path, "report.csv", &json!({})).unwrap();
+        assert_eq!(page["encoding"], "windows-1251");
+        assert_eq!(page["columns"], json!(["город", "население"]));
+        assert_eq!(page["rows"], json!([["Москва", "13000000"]]));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn csv_decodes_utf16_boms_and_explicit_legacy_codepages() {
+        let text = "name,note\r\nАнна,\"строка 1\nстрока 2\"\r\n";
+        let mut le = vec![0xff, 0xfe];
+        for unit in text.encode_utf16() {
+            le.extend_from_slice(&unit.to_le_bytes());
+        }
+        let (root, path) = temp_file("csv-utf16le", "data.csv", &le);
+        let page = csv_read(&path, "data.csv", &json!({})).unwrap();
+        assert_eq!(page["encoding"], "utf-16le");
+        assert_eq!(page["encoding_auto"], true);
+        assert_eq!(page["encoding_source"], "bom");
+        assert_eq!(page["columns"], json!(["name", "note"]));
+        assert_eq!(page["rows"], json!([["Анна", "строка 1\nстрока 2"]]));
+        assert!(page.get("warning").is_none());
+        assert_eq!(fs::read(&path).unwrap(), le);
+
+        let mut be = vec![0xfe, 0xff];
+        for unit in text.encode_utf16() {
+            be.extend_from_slice(&unit.to_be_bytes());
+        }
+        fs::write(&path, &be).unwrap();
+        let page = csv_read(&path, "data.csv", &json!({})).unwrap();
+        assert_eq!(page["encoding"], "utf-16be");
+        assert_eq!(page["encoding_source"], "bom");
+        assert_eq!(page["rows"], json!([["Анна", "строка 1\nстрока 2"]]));
+
+        let utf8_bom = b"\xef\xbb\xbfname,value\r\nA,1\r\n";
+        fs::write(&path, utf8_bom).unwrap();
+        let page = csv_read(&path, "data.csv", &json!({})).unwrap();
+        assert_eq!(page["encoding"], "utf-8");
+        assert_eq!(page["encoding_source"], "bom");
+        assert_eq!(page["rows"], json!([["A", "1"]]));
+
+        let plain = b"name,value\r\nA,1\r\n";
+        fs::write(&path, plain).unwrap();
+        let page = csv_read(&path, "data.csv", &json!({})).unwrap();
+        assert_eq!(page["encoding"], "utf-8");
+        assert_eq!(page["encoding_source"], "utf-8");
+        assert_eq!(page["rows"], json!([["A", "1"]]));
+
+        let cp1251 = [200, 236, 255, 59, 195, 238, 240, 238, 228, 13, 10];
+        fs::write(&path, cp1251).unwrap();
+        assert_eq!(
+            decode_explicit(&cp1251, TextEncoding::Windows1251).unwrap(),
+            "Имя;Город\r\n"
+        );
+        assert_eq!(
+            decode_explicit(
+                &[143, 224, 168, 162, 165, 226, 44, 32, 172, 168, 224],
+                TextEncoding::Cp866
+            )
+            .unwrap(),
+            "Привет, мир"
+        );
+        assert_eq!(
+            decode_explicit(b"caf\xe9;na\xefve", TextEncoding::Windows1252).unwrap(),
+            "café;naïve"
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn csv_rejects_unknown_or_mismatched_encodings() {
+        let cp1251 = [200, 236, 255, 59, 195, 238, 240, 238, 228, 13, 10];
+        let (root, path) = temp_file("csv-encoding-errors", "data.csv", &cp1251);
+        let unknown = csv_read(&path, "data.csv", &json!({"encoding":"klingon"}))
+            .unwrap_err()
+            .to_string();
+        assert!(unknown.contains("unsupported encoding"));
+        assert!(unknown.contains("windows-1251"));
+        let wrong = csv_read(&path, "data.csv", &json!({"encoding":"utf-8"}))
+            .unwrap_err()
+            .to_string();
+        assert!(wrong.contains("not valid utf-8"));
+        fs::write(&path, [0xff, 0xfe, 0x41]).unwrap();
+        assert!(csv_read(&path, "data.csv", &json!({})).is_err());
+        assert!(csv_read(&path, "data.csv", &json!({"encoding":"utf-16le"})).is_err());
+        assert!(csv_read(&path, "data.csv", &json!({"encoding":42})).is_err());
+        assert_eq!(fs::read(&path).unwrap(), vec![0xff, 0xfe, 0x41]);
+        let _ = fs::remove_dir_all(root);
     }
 }

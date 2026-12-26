@@ -29,3 +29,4 @@ tools/office-kit/*.spec
 tools/diagram-render/target/
 __pycache__/
 *.pyc
+/temp/

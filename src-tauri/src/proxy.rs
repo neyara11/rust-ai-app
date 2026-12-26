@@ -22,11 +22,11 @@ pub const SERVER_NAME: &str = "platform";
 /// Inline cap for text read into the model context (`read_file`, skill read).
 /// 256 KiB is roughly 64k tokens, a sensible single-tool share of a 256k-token
 /// context window. Larger files are reported as `truncated`.
-const MAX_READ_BYTES: usize = 256 * 1024;
+pub(crate) const MAX_READ_BYTES: usize = 256 * 1024;
 /// Default page for text-like reads. Kept below the agent engine's inline
 /// tool-output cut (~50k chars) so a page arrives whole; callers page with
 /// `offset`/`limit` (bytes) and may ask for up to `MAX_READ_BYTES`.
-const READ_PAGE_DEFAULT: usize = 40 * 1024;
+pub(crate) const READ_PAGE_DEFAULT: usize = 40 * 1024;
 /// File and artifact results are already bounded by `MAX_READ_BYTES`; this
 /// margin covers the JSON envelope (pretty printing, escaping) so the gateway
 /// wrapper does not cut them a second time.
@@ -51,9 +51,13 @@ const FILE_TOOLS: &[&str] = &[
     "write_file",
     "append_file",
     "edit_file",
+    "copy_file",
     "delete_file",
     "json_get",
     "csv_read",
+    "zip_list",
+    "zip_read",
+    "markdown_to_docx",
 ];
 /// Platform-owned, read-only access to the app's own artifact dumps, so the
 /// agent can read a truncated tool result instead of asking the user to grep
@@ -559,7 +563,7 @@ fn utf8_prefix(bytes: &[u8], cap: usize) -> Result<String> {
 
 /// Byte paging for text-like content: `offset` and `limit` are bytes, and a
 /// page never starts or ends inside a multi-byte character.
-fn page_offset_limit(args: &Value) -> (u64, usize) {
+pub(crate) fn page_offset_limit(args: &Value) -> (u64, usize) {
     let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0);
     let limit = args
         .get("limit")
@@ -572,7 +576,7 @@ fn page_offset_limit(args: &Value) -> (u64, usize) {
 /// Cuts one page out of `window`, which must hold bytes starting at `offset`.
 /// Returns the page text and the absolute offset to continue from. If `offset`
 /// lands inside a character, the partial character is skipped.
-fn utf8_page(window: &[u8], offset: u64, size: u64, limit: usize) -> Result<(String, u64)> {
+pub(crate) fn utf8_page(window: &[u8], offset: u64, size: u64, limit: usize) -> Result<(String, u64)> {
     if offset > size {
         return msg(format!("offset {offset} is beyond the content size {size}"));
     }
@@ -1105,6 +1109,23 @@ impl Proxy {
         result
     }
 
+    /// Canonical Rust paths on Windows carry a `\\?\` prefix. Package tools
+    /// (especially Python converters) compare argument paths with their normal
+    /// working directory, so hand them a display-form path instead.
+    fn package_path_arg(path: &Path) -> String {
+        let text = path.to_string_lossy();
+        #[cfg(windows)]
+        {
+            if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+                return format!(r"\\{rest}");
+            }
+            if let Some(rest) = text.strip_prefix(r"\\?\") {
+                return rest.to_string();
+            }
+        }
+        text.into_owned()
+    }
+
     fn package_call(
         &self,
         tool: &str,
@@ -1137,12 +1158,14 @@ impl Proxy {
         if files_mode {
             let input = input.as_ref().unwrap();
             let output = output.as_ref().unwrap();
+            let input_arg = Self::package_path_arg(input);
+            let output_arg = Self::package_path_arg(output);
             if argv.is_empty() {
                 command
                     .arg("--input")
-                    .arg(input)
+                    .arg(&input_arg)
                     .arg("--output")
-                    .arg(output);
+                    .arg(&output_arg);
             } else {
                 let mut uses_input = false;
                 let mut uses_output = false;
@@ -1154,8 +1177,8 @@ impl Proxy {
                         uses_output = true;
                     }
                     command.arg(
-                        raw.replace("{input}", &input.to_string_lossy())
-                            .replace("{output}", &output.to_string_lossy()),
+                        raw.replace("{input}", &input_arg)
+                            .replace("{output}", &output_arg),
                     );
                 }
                 if !uses_input || !uses_output {
@@ -2032,7 +2055,7 @@ fn file_specs() -> Vec<Value> {
     vec![
         json!({
             "name": "list_files",
-            "description": "РЎРїРёСЃРѕРє С„Р°Р№Р»РѕРІ Рё РїР°РїРѕРє РІ СЂР°Р±РѕС‡РµР№ РїР°РїРєРµ. path вЂ” РѕС‚РЅРѕСЃРёС‚РµР»СЊРЅС‹Р№ РїСѓС‚СЊ, РїРѕ СѓРјРѕР»С‡Р°РЅРёСЋ РєРѕСЂРµРЅСЊ.",
+            "description": "Список файлов и папок в рабочей папке. path — относительный путь, по умолчанию корень.",
             "inputSchema": {
                 "type": "object",
                 "properties": { "path": { "type": "string" } },
@@ -2073,7 +2096,7 @@ fn file_specs() -> Vec<Value> {
         }),
         json!({
             "name": "write_file",
-            "description": "РЎРѕР·РґР°С‚СЊ РёР»Рё РїРµСЂРµР·Р°РїРёСЃР°С‚СЊ С‚РµРєСЃС‚РѕРІС‹Р№ С„Р°Р№Р» РІ СЂР°Р±РѕС‡РµР№ РїР°РїРєРµ. РџСѓС‚СЊ РѕС‚РЅРѕСЃРёС‚РµР»СЊРЅС‹Р№.",
+            "description": "Создать или перезаписать текстовый UTF-8 файл в рабочей папке. Путь относительный. Возвращает bytes — фактический размер файла в байтах.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -2086,12 +2109,13 @@ fn file_specs() -> Vec<Value> {
         }),
         json!({
             "name": "append_file",
-            "description": "Р”РѕРїРёСЃР°С‚СЊ С‚РµРєСЃС‚ РІ РєРѕРЅРµС† С„Р°Р№Р»Р° РІ СЂР°Р±РѕС‡РµР№ РїР°РїРєРµ; СЃРѕР·РґР°С‘С‚ С„Р°Р№Р», РµСЃР»Рё РµРіРѕ РЅРµС‚.",
+            "description": "Дописать текст в конец файла в рабочей папке; создаёт файл, если его нет. Для больших файлов передавай offset — ожидаемый текущий размер файла в байтах (из file_bytes предыдущего ответа). Если этот чанк уже записан по указанному смещению, повтор возвращает appended:false, duplicate:true без изменения файла; при другом расхождении размера возвращается ошибка. В ответе bytes — длина дописанного фрагмента, file_bytes — новый размер файла.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "path": { "type": "string" },
-                    "content": { "type": "string" }
+                    "content": { "type": "string" },
+                    "offset": { "type": "integer", "minimum": 0, "description": "Ожидаемый текущий размер файла в байтах перед дописыванием; обязателен для идемпотентной чанковой записи" }
                 },
                 "required": ["path", "content"],
                 "additionalProperties": false
@@ -2109,6 +2133,20 @@ fn file_specs() -> Vec<Value> {
                     "replace_all": { "type": "boolean", "default": false, "description": "true — заменить все вхождения old_string; false — только единственное вхождение" }
                 },
                 "required": ["path", "old_string", "new_string"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "copy_file",
+            "description": "Побайтово скопировать обычный файл внутри рабочей папки без генерации содержимого моделью: source и target — относительные пути, при overwrite: true существующий target заменяется. Без overwrite уже существующий файл не перезаписывается. Запись проходит подтверждение и аудит; возвращает bytes и file_bytes.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "source": { "type": "string", "description": "Относительный путь к исходному файлу" },
+                    "target": { "type": "string", "description": "Относительный путь к копии" },
+                    "overwrite": { "type": "boolean", "default": false, "description": "true — разрешить замену существующего target" }
+                },
+                "required": ["source", "target"],
                 "additionalProperties": false
             }
         }),
@@ -2153,6 +2191,49 @@ fn file_specs() -> Vec<Value> {
                     "path": { "type": "string", "description": "Относительный путь к удаляемому файлу внутри рабочей папки" }
                 },
                 "required": ["path"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "zip_list",
+            "description": "Показать содержимое ZIP-архива из рабочей папки без распаковки (подходит для .zip, .difypkg и других ZIP-контейнеров). path — относительный путь к архиву; offset и limit задают страницу списка записей (по умолчанию 200, максимум 500). Возвращает entries (name, type, bytes, compressed_bytes, encrypted), total_entries, offset, next_offset, eof, truncated. Только чтение.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Относительный путь к ZIP-архиву в рабочей папке" },
+                    "offset": { "type": "integer", "minimum": 0, "default": 0, "description": "Нулевое смещение по списку записей" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 500, "default": 200, "description": "Максимум записей на страницу" }
+                },
+                "required": ["path"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "zip_read",
+            "description": "Прочитать одну текстовую запись UTF-8 из ZIP-архива рабочей папки по точному имени entry из platform_zip_list. Чтение постраничное: offset и limit задаются в байтах (по умолчанию 0 и 40 КиБ, максимум 256 КиБ), возвращаются text, offset, next_offset, eof, truncated и bytes. Только чтение, без распаковки на диск; бинарные записи, шифрованные записи и записи больше 16 МиБ не поддерживаются.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Относительный путь к ZIP-архиву в рабочей папке" },
+                    "entry": { "type": "string", "description": "Точное имя записи из platform_zip_list, например manifest.yaml" },
+                    "offset": { "type": "integer", "minimum": 0, "default": 0, "description": "Байтовое смещение в тексте записи" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 262144, "default": 40960, "description": "Размер страницы в байтах" }
+                },
+                "required": ["path", "entry"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "markdown_to_docx",
+            "description": "Платформенный экспорт markdown в Word (.docx), независимый от пакетных конвертеров приложений. input — относительный путь к исходному markdown, output — относительный путь результата с расширением .docx. Поддерживаются заголовки, абзацы, **жирный**, *курсив*, inline-код, ссылки, маркированные и нумерованные списки, цитаты, блоки кода, GFM-таблицы и картинки отдельной строкой ![Подпись](путь) относительно входного файла внутри рабочей папки. Существующий output заменяется только при overwrite: true. Запись проходит подтверждение и аудит.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "input": { "type": "string", "description": "Относительный путь к исходному markdown-файлу" },
+                    "output": { "type": "string", "description": "Относительный путь к создаваемому .docx" },
+                    "overwrite": { "type": "boolean", "default": false, "description": "true — разрешить замену существующего файла output" }
+                },
+                "required": ["input", "output"],
                 "additionalProperties": false
             }
         }),
@@ -2685,7 +2766,7 @@ fn file_call(workspace: &Path, name: &str, args: &Value) -> Result<Value> {
             }
             let path = resolve_path(workspace, raw, true)?;
             fs::write(&path, content)?;
-            Ok(json!({ "path": raw, "bytes": content.len() }))
+            Ok(json!({ "path": raw, "bytes": content.len(), "file_bytes": content.len() }))
         }
         "append_file" => {
             let raw = text_arg(args, "path")?;
@@ -2697,14 +2778,65 @@ fn file_call(workspace: &Path, name: &str, args: &Value) -> Result<Value> {
                     MAX_WRITE_BYTES
                 ));
             }
+            let expected_offset = match args.get("offset") {
+                None | Some(Value::Null) => None,
+                Some(value) => match value.as_u64() {
+                    Some(offset) => Some(offset),
+                    None => return msg("offset must be a non-negative integer"),
+                },
+            };
             let path = resolve_path(workspace, raw, true)?;
+            let existed = path.exists();
+            if existed && !path.is_file() {
+                return msg(format!("not a regular file: {raw}"));
+            }
+            let current_len = if existed {
+                fs::metadata(&path)?.len()
+            } else {
+                0
+            };
+            if let Some(expected) = expected_offset {
+                if current_len != expected {
+                    let already_written = expected <= current_len
+                        && expected.saturating_add(content.len() as u64) <= current_len
+                        && (content.is_empty() || {
+                            use std::io::{Read as _, Seek as _, SeekFrom};
+                            let mut file = fs::File::open(&path)?;
+                            file.seek(SeekFrom::Start(expected))?;
+                            let mut existing = vec![0u8; content.len()];
+                            file.read_exact(&mut existing).is_ok() && existing == content.as_bytes()
+                        });
+                    if already_written {
+                        return Ok(json!({
+                            "path": raw,
+                            "bytes": 0,
+                            "file_bytes": current_len,
+                            "offset": expected,
+                            "appended": false,
+                            "duplicate": true
+                        }));
+                    }
+                    return msg(format!(
+                        "append offset mismatch for {raw}: expected {expected} bytes, file is {current_len} bytes; pass the actual current size as offset (use file_bytes from the previous write_file/append_file response)"
+                    ));
+                }
+            }
             use std::io::Write as _;
             let mut file = fs::OpenOptions::new()
                 .create(true)
                 .append(true)
                 .open(&path)?;
             file.write_all(content.as_bytes())?;
-            Ok(json!({ "path": raw, "bytes": content.len() }))
+            drop(file);
+            let file_bytes = fs::metadata(&path)?.len();
+            Ok(json!({
+                "path": raw,
+                "bytes": content.len(),
+                "file_bytes": file_bytes,
+                "offset": expected_offset.unwrap_or(current_len),
+                "appended": true,
+                "duplicate": false
+            }))
         }
         "edit_file" => {
             let raw = text_arg(args, "path")?;
@@ -2768,6 +2900,42 @@ fn file_call(workspace: &Path, name: &str, args: &Value) -> Result<Value> {
                 "bytes": updated.len()
             }))
         }
+        "copy_file" => {
+            let raw_source = text_arg(args, "source")?;
+            let raw_target = text_arg(args, "target")?;
+            let overwrite = match args.get("overwrite") {
+                None => false,
+                Some(Value::Bool(value)) => *value,
+                Some(_) => return msg("overwrite must be a boolean"),
+            };
+            let source = resolve_path(workspace, raw_source, false)?;
+            if !source.is_file() {
+                return msg(format!("source is not a regular file: {raw_source}"));
+            }
+            let target = resolve_path(workspace, raw_target, true)?;
+            if target.is_dir() {
+                return msg(format!("target is a directory: {raw_target}"));
+            }
+            let existed = target.exists();
+            if existed {
+                if fs::canonicalize(&target)? == source {
+                    return msg("source and target must be different files");
+                }
+                if !overwrite {
+                    return msg(format!(
+                        "target already exists: {raw_target}; set overwrite: true to replace it"
+                    ));
+                }
+            }
+            let copied = fs::copy(&source, &target)?;
+            Ok(json!({
+                "source": raw_source,
+                "target": raw_target,
+                "bytes": copied,
+                "file_bytes": copied,
+                "overwritten": existed
+            }))
+        }
         "json_get" => {
             let raw = text_arg(args, "path")?;
             let path = resolve_path(workspace, raw, false)?;
@@ -2783,6 +2951,65 @@ fn file_call(workspace: &Path, name: &str, args: &Value) -> Result<Value> {
                 return msg(format!("not a file: {}", path.display()));
             }
             crate::structured::csv_read(&path, raw, args)
+        }
+        "zip_list" => {
+            let raw = text_arg(args, "path")?;
+            let path = resolve_path(workspace, raw, false)?;
+            if !path.is_file() {
+                return msg(format!("not a file: {}", path.display()));
+            }
+            crate::archive::list(&path, raw, args)
+        }
+        "zip_read" => {
+            let raw = text_arg(args, "path")?;
+            let path = resolve_path(workspace, raw, false)?;
+            if !path.is_file() {
+                return msg(format!("not a file: {}", path.display()));
+            }
+            crate::archive::read(&path, raw, args)
+        }
+        "markdown_to_docx" => {
+            let raw_input = text_arg(args, "input")?;
+            let raw_output = text_arg(args, "output")?;
+            let overwrite = match args.get("overwrite") {
+                None => false,
+                Some(Value::Bool(value)) => *value,
+                Some(_) => return msg("overwrite must be a boolean"),
+            };
+            let input = resolve_path(workspace, raw_input, false)?;
+            if !input.is_file() {
+                return msg(format!("not a file: {raw_input}"));
+            }
+            let output = resolve_path(workspace, raw_output, true)?;
+            if !is_docx_path(&output) {
+                return msg("output must have a .docx extension");
+            }
+            if output.is_dir() {
+                return msg(format!("output is a directory: {raw_output}"));
+            }
+            let existed = output.exists();
+            if existed {
+                if fs::canonicalize(&output)? == input {
+                    return msg("input and output must be different files");
+                }
+                if !overwrite {
+                    return msg(format!(
+                        "output already exists: {raw_output}; set overwrite: true to replace it"
+                    ));
+                }
+            }
+            let rendered = crate::docx::render(&input, workspace)?;
+            fs::write(&output, &rendered.bytes)?;
+            Ok(json!({
+                "input": raw_input,
+                "output": raw_output,
+                "bytes": rendered.bytes.len(),
+                "images": rendered.stats.images,
+                "tables": rendered.stats.tables,
+                "paragraphs": rendered.stats.paragraphs,
+                "title": rendered.title,
+                "overwritten": existed
+            }))
         }
         "delete_file" => {
             let raw = text_arg(args, "path")?;
@@ -3008,9 +3235,13 @@ mod tests {
         assert!(names.contains(&"read_file".to_string()));
         assert!(names.contains(&"write_file".to_string()));
         assert!(names.contains(&"edit_file".to_string()));
+        assert!(names.contains(&"copy_file".to_string()));
         assert!(names.contains(&"delete_file".to_string()));
         assert!(names.contains(&"json_get".to_string()));
         assert!(names.contains(&"csv_read".to_string()));
+        assert!(names.contains(&"zip_list".to_string()));
+        assert!(names.contains(&"zip_read".to_string()));
+        assert!(names.contains(&"markdown_to_docx".to_string()));
         assert!(names.contains(&"artifact_read".to_string()));
         assert!(names.contains(&"artifact_search".to_string()));
         assert!(names.contains(&"calculate".to_string()));
@@ -3021,9 +3252,13 @@ mod tests {
         assert!(!names.contains(&"search_files".to_string()));
         assert!(!names.contains(&"read_file".to_string()));
         assert!(!names.contains(&"edit_file".to_string()));
+        assert!(!names.contains(&"copy_file".to_string()));
         assert!(!names.contains(&"delete_file".to_string()));
         assert!(!names.contains(&"json_get".to_string()));
         assert!(!names.contains(&"csv_read".to_string()));
+        assert!(!names.contains(&"zip_list".to_string()));
+        assert!(!names.contains(&"zip_read".to_string()));
+        assert!(!names.contains(&"markdown_to_docx".to_string()));
         // Dumps are the app's own output, so they stay available without files.
         assert!(names.contains(&"artifact_read".to_string()));
         assert!(names.contains(&"calculate".to_string()));
@@ -3171,6 +3406,30 @@ mod tests {
         let spec = package_spec(&tool);
         assert_eq!(spec["inputSchema"]["required"], json!(["input", "output"]));
         assert_eq!(spec["name"], "convert");
+    }
+
+    #[test]
+    fn package_tool_paths_drop_windows_verbatim_prefix() {
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                Proxy::package_path_arg(Path::new(r"\\?\D:\work\office-pro\temp\report.md")),
+                r"D:\work\office-pro\temp\report.md"
+            );
+            assert_eq!(
+                Proxy::package_path_arg(Path::new(r"\\?\UNC\server\share\report.md")),
+                r"\\server\share\report.md"
+            );
+            assert_eq!(
+                Proxy::package_path_arg(Path::new(r"D:\work\report.md")),
+                r"D:\work\report.md"
+            );
+        }
+        #[cfg(not(windows))]
+        assert_eq!(
+            Proxy::package_path_arg(Path::new("/work/report.md")),
+            "/work/report.md"
+        );
     }
 
     #[test]
@@ -3416,6 +3675,201 @@ mod tests {
         assert_eq!(read["text"], "hello world");
         let listed = file_call(&root, "list_files", &json!({ "path": "docs" })).unwrap();
         assert_eq!(listed["entries"][0]["name"], "a.md");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn append_with_offset_is_idempotent_for_repeated_chunks_and_rejects_conflicts() {
+        let root = temp_workspace("append-chunks");
+        let first = file_call(
+            &root,
+            "write_file",
+            &json!({ "path": "big.yaml", "content": "part-1\n" }),
+        )
+        .unwrap();
+        assert_eq!(first["bytes"], 7);
+        assert_eq!(first["file_bytes"], 7);
+
+        let second = file_call(
+            &root,
+            "append_file",
+            &json!({ "path": "big.yaml", "content": "часть-2\n", "offset": 7 }),
+        )
+        .unwrap();
+        assert_eq!(second["appended"], true);
+        assert_eq!(second["duplicate"], false);
+        assert_eq!(second["bytes"], "часть-2\n".len());
+        assert_eq!(second["file_bytes"], 7 + "часть-2\n".len() as u64);
+        let after_second = fs::read(root.join("big.yaml")).unwrap();
+        assert_eq!(after_second, "part-1\nчасть-2\n".as_bytes());
+
+        let retry = file_call(
+            &root,
+            "append_file",
+            &json!({ "path": "big.yaml", "content": "часть-2\n", "offset": 7 }),
+        )
+        .unwrap();
+        assert_eq!(retry["appended"], false);
+        assert_eq!(retry["duplicate"], true);
+        assert_eq!(retry["bytes"], 0);
+        assert_eq!(retry["file_bytes"], after_second.len() as u64);
+        assert_eq!(fs::read(root.join("big.yaml")).unwrap(), after_second);
+
+        let conflict = file_call(
+            &root,
+            "append_file",
+            &json!({ "path": "big.yaml", "content": "другой чанк", "offset": 7 }),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(conflict.contains("append offset mismatch"));
+        assert_eq!(fs::read(root.join("big.yaml")).unwrap(), after_second);
+
+        let stale = file_call(
+            &root,
+            "append_file",
+            &json!({ "path": "big.yaml", "content": "x", "offset": 0 }),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(stale.contains("append offset mismatch"));
+        assert_eq!(fs::read(root.join("big.yaml")).unwrap(), after_second);
+
+        let bad = file_call(
+            &root,
+            "append_file",
+            &json!({ "path": "big.yaml", "content": "x", "offset": -1 }),
+        );
+        assert!(bad.is_err());
+        assert_eq!(fs::read(root.join("big.yaml")).unwrap(), after_second);
+
+        let created = file_call(
+            &root,
+            "append_file",
+            &json!({ "path": "new.txt", "content": "начало", "offset": 0 }),
+        )
+        .unwrap();
+        assert_eq!(created["appended"], true);
+        assert_eq!(fs::read_to_string(root.join("new.txt")).unwrap(), "начало");
+        assert!(file_call(
+            &root,
+            "append_file",
+            &json!({ "path": "new.txt", "content": "x", "offset": 100 })
+        )
+        .is_err());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn copy_file_preserves_bytes_and_requires_overwrite_for_existing_target() {
+        let root = temp_workspace("copy");
+        let original: Vec<u8> = b"header\r\n\xd0\x9f\xd1\x80\xd0\xb8\xd0\xb2\xd0\xb5\xd1\x82\n\x00\xff trailing".to_vec();
+        fs::write(root.join("source.bin"), &original).unwrap();
+
+        let copied = file_call(
+            &root,
+            "copy_file",
+            &json!({ "source": "source.bin", "target": "nested/copy.bin" }),
+        )
+        .unwrap();
+        assert_eq!(copied["bytes"], original.len() as u64);
+        assert_eq!(copied["overwritten"], false);
+        assert_eq!(fs::read(root.join("nested/copy.bin")).unwrap(), original);
+        assert_eq!(fs::read(root.join("source.bin")).unwrap(), original);
+
+        let refused = file_call(
+            &root,
+            "copy_file",
+            &json!({ "source": "source.bin", "target": "nested/copy.bin" }),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(refused.contains("already exists"));
+        fs::write(root.join("source.bin"), b"new content").unwrap();
+        let replaced = file_call(
+            &root,
+            "copy_file",
+            &json!({ "source": "source.bin", "target": "nested/copy.bin", "overwrite": true }),
+        )
+        .unwrap();
+        assert_eq!(replaced["overwritten"], true);
+        assert_eq!(fs::read(root.join("nested/copy.bin")).unwrap(), b"new content");
+        assert!(file_call(
+            &root,
+            "copy_file",
+            &json!({ "source": "source.bin", "target": "source.bin", "overwrite": true })
+        )
+        .is_err());
+        assert!(file_call(
+            &root,
+            "copy_file",
+            &json!({ "source": "source.bin", "target": "../escape.bin" })
+        )
+        .is_err());
+        assert!(file_call(
+            &root,
+            "copy_file",
+            &json!({ "source": "../outside.bin", "target": "x.bin" })
+        )
+        .is_err());
+        assert!(file_call(
+            &root,
+            "copy_file",
+            &json!({ "source": "source.bin", "target": "nested", "overwrite": true })
+        )
+        .is_err());
+        assert_eq!(fs::read(root.join("source.bin")).unwrap(), b"new content");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn markdown_to_docx_is_a_workspace_write_tool_with_overwrite_guard() {
+        let root = temp_workspace("md-docx");
+        fs::write(root.join("report.md"), "# Отчёт\n\nПривет, **мир**!\n").unwrap();
+        let created = file_call(
+            &root,
+            "markdown_to_docx",
+            &json!({ "input": "report.md", "output": "out/report.docx" }),
+        )
+        .unwrap();
+        assert_eq!(created["title"], "Отчёт");
+        assert_eq!(created["overwritten"], false);
+        assert!(created["bytes"].as_u64().unwrap() > 1000);
+        assert!(root.join("out/report.docx").is_file());
+        let refused = file_call(
+            &root,
+            "markdown_to_docx",
+            &json!({ "input": "report.md", "output": "out/report.docx" }),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(refused.contains("already exists"));
+        let replaced = file_call(
+            &root,
+            "markdown_to_docx",
+            &json!({ "input": "report.md", "output": "out/report.docx", "overwrite": true }),
+        )
+        .unwrap();
+        assert_eq!(replaced["overwritten"], true);
+        assert!(file_call(
+            &root,
+            "markdown_to_docx",
+            &json!({ "input": "report.md", "output": "report.txt" })
+        )
+        .is_err());
+        assert!(file_call(
+            &root,
+            "markdown_to_docx",
+            &json!({ "input": "report.md", "output": "report.md", "overwrite": true })
+        )
+        .is_err());
+        assert_eq!(fs::read_to_string(root.join("report.md")).unwrap(), "# Отчёт\n\nПривет, **мир**!\n");
+        assert!(file_call(
+            &root,
+            "markdown_to_docx",
+            &json!({ "input": "../missing.md", "output": "x.docx" })
+        )
+        .is_err());
         let _ = fs::remove_dir_all(root);
     }
 

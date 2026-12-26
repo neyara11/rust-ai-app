@@ -318,7 +318,7 @@ powershell -File tools\build-installer.ps1 -Trust   # сборка + dev-под�
 - Для офлайн-сборки нужны кеши Tauri `%LOCALAPPDATA%\tauri\{NSIS,WixTools314}`
   (WebView2 туда больше не скачивается). Альтернатива для корпоративного
   контура — `fixedRuntime` с локальной папкой рантайма.
-- Результат: NSIS-установщик `ECO AIOps_0.9.1_x64-setup.exe` в
+- Результат: NSIS-установщик `ECO AIOps_0.10.0_x64-setup.exe` в
   `src-tauri/target/release/bundle/nsis/`. `bundle.targets` — `["nsis"]`;
   MSI в релиз не собирается.
 - Подпись Authenticode для dev-сборки:
@@ -339,12 +339,16 @@ powershell -File tools\build-installer.ps1 -Trust   # сборка + dev-под�
 | `search_files` | поиск по текстовым файлам без внешнего ripgrep: `query`, `regex`, `case_sensitive`, `path`, `file_glob`, `max_results`; возвращает `path`/`line`/`column`/`text` и `truncated` |
 | `read_file` | постраничное чтение текста/`.docx`/`.xlsx`: `offset`/`limit`, в ответе `next_offset`/`eof`; страница ≤ 256 КиБ (текст по умолчанию 40 КиБ, `.xlsx` — строки) |
 | `write_file` | создание/перезапись (≤ 1 МиБ) |
-| `append_file` | дописать в конец |
+| `append_file` | дописать текст в конец (≤ 1 МиБ на фрагмент). `offset` — ожидаемый текущий размер файла в байтах для идемпотентной чанковой записи: повтор уже записанного фрагмента по тому же смещению возвращает `appended: false`, `duplicate: true` без изменения файла, расхождение размера — ошибку. В ответе `bytes` — длина фрагмента, `file_bytes` — новый размер файла |
 | `edit_file` | точечная замена `old_string` → `new_string`: по умолчанию фрагмент должен быть уникальным, `replace_all: true` заменяет все вхождения; подтверждается как запись, файл и результат ≤ 1 МиБ |
+| `copy_file` | побайтово скопировать обычный файл внутри рабочей папки: `source`, `target`, опционально `overwrite` (по умолчанию `false`); подтверждается как запись, возвращает `bytes`/`file_bytes` |
 | `delete_file` | удалить один обычный файл внутри рабочей папки; каталоги и символические ссылки запрещены, требуется подтверждение по политике записи |
 | `json_get` | значение JSON-файла (до 16 МиБ) по RFC 6901 `pointer`; массивы читаются страницами `offset`/`limit` с `next_offset`/`eof`/`truncated`, ответ ≤ 40 КиБ |
-| `csv_read` | строки UTF-8 CSV (до 16 МиБ): `delimiter`, `has_header`, выбор `columns`, страницы `offset`/`limit`; возвращает `columns`, `rows`, `total_rows`, `next_offset`, `eof`, `truncated`, ответ ≤ 40 КиБ |
-| `docx_export` | exe из пакета: markdown → `.docx` |
+| `csv_read` | строки CSV (до 16 МиБ) в UTF-8, UTF-16 или офисных кодировках: `encoding` (`auto` по умолчанию, `utf-8`, `utf-16le`, `utf-16be`, `windows-1251`, `windows-1252`, `cp866`), `delimiter`, `has_header`, выбор `columns`, страницы `offset`/`limit`; возвращает `encoding`, `encoding_auto`, `encoding_source`, `warning` (при неоднозначном автоопределении), `columns`, `rows`, `total_rows`, `next_offset`, `eof`, `truncated`, ответ ≤ 40 КиБ. Исходный файл на диске не перекодируется |
+| `zip_list` | read-only список записей ZIP-контейнера из рабочей папки (`.zip`, `.difypkg` и др.) без распаковки: `path`, `offset`/`limit` (по умолчанию 200, максимум 500); возвращает `name`, `type`, `bytes`, `compressed_bytes`, `encrypted`, `total_entries`, `next_offset`, `eof`, `truncated` |
+| `zip_read` | read-only чтение одной текстовой записи UTF-8 из ZIP по точному имени `entry` и `path`: `offset`/`limit` в байтах (по умолчанию 40 КиБ, максимум 256 КиБ); возвращает `text`, `next_offset`, `eof`, `truncated`, `bytes`. Бинарные, шифрованные записи, каталоги и записи больше 16 МиБ отклоняются; на диск ничего не распаковывается |
+| `markdown_to_docx` | платформенный экспорт markdown → `.docx`: `input`, `output` (`.docx`), опционально `overwrite` (по умолчанию `false`); запись с подтверждением и аудитом. Заголовки, абзацы, `**жирный**`, `*курсив*`, inline-код, ссылки, списки, цитаты, блоки кода, GFM-таблицы, картинки PNG/JPEG/GIF/BMP отдельной строкой внутри рабочей папки. Отдельный инструмент, пакетные конвертеры `office-pro` не заменяет |
+| `docx_export` | пакетный exe приложения (например, `office-pro`/`office-kit`): markdown → `.docx`; остаётся без изменений и доступен под своим именем `platform_docx_export` |
 
 Пути только относительные. Абсолютные пути, `..` и выход за папку (включая symlink)
 отклоняются после канонизации.

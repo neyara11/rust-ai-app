@@ -120,8 +120,12 @@ icon.svg                     # необязательно: иконка карт
 Доступы:
 
 - Без `file_scopes: ["workspace"]` агент не получит `list_files`, `search_files`,
-  `read_file`, `write_file`, `append_file`, `edit_file`, `delete_file`, `json_get`,
-  `csv_read`.
+  `read_file`, `write_file`, `append_file`, `edit_file`, `copy_file`, `delete_file`,
+  `json_get`, `csv_read`, `zip_list`, `zip_read`, `markdown_to_docx`.
+- `zip_list`/`zip_read` только читают ZIP-контейнеры (включая `.difypkg`) внутри
+  рабочей папки без распаковки на диск. `markdown_to_docx` — платформенный экспорт
+  markdown в `.docx`; это отдельный инструмент, пакетные конвертеры приложений
+  (например, `docx_export` у `office-pro`) он не заменяет.
 - `artifact_list`, `artifact_search`, `artifact_read` доступны всегда: это
   read-only доступ к дампам сессий приложения (`dumps.ndjson` и сохранённому
   полному выводу крупных tool-результатов). Так агент сам дочитывает усечённый

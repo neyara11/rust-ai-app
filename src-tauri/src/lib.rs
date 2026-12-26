@@ -1,8 +1,10 @@
 pub mod artifacts;
 pub mod allowlist;
+pub mod archive;
 pub mod calculator;
 pub mod commands;
 pub mod config;
+pub mod docx;
 pub mod engine;
 pub mod error;
 pub mod identity;

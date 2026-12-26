@@ -1922,6 +1922,50 @@ fn platform_tools_prompt(
              без загрузки файла целиком; при `eof: false` продолжай с `next_offset`."
                 .to_string(),
         );
+        lines.push(
+            "- `platform_copy_file` — побайтово скопировать обычный файл внутри рабочей папки: \
+             `source`, `target`, при необходимости `overwrite: true`. Без `overwrite` \
+             существующий target не перезаписывается; копирование проходит подтверждение и \
+             аудит как запись. Для изменения существующего большого файла используй сценарий \
+             «`platform_copy_file` → точечные `platform_edit_file` → проверка результата»."
+                .to_string(),
+        );
+        lines.push(
+            "- Большие новые файлы пиши частями, без скриптов-генераторов: первый фрагмент — \
+             `platform_write_file` (перезапись), затем `platform_append_file` чанками по 8–16 КБ. \
+             В каждом вызове `platform_append_file` передавай `offset` — ожидаемый текущий размер \
+             файла в байтах (из `file_bytes` предыдущего ответа `write_file`/`append_file`). \
+             Если этот чанк уже записан по указанному смещению, повтор безопасен: вернётся \
+             `appended: false`, `duplicate: true`, файл не изменится. При несовпадении размера \
+             дописывание отклоняется — проверь фактический размер и продолжай с него. После \
+             сборки проверь размер и, если формат это позволяет, распарси результат. \
+             Не пиши Python- или иные скрипты-генераторы вместо доступных файловых инструментов, \
+             если пользователь не просил именно скрипт."
+                .to_string(),
+        );
+        lines.push(
+            "- `platform_zip_list` — список записей ZIP-архива из рабочей папки без \
+             распаковки (`.zip`, `.difypkg` и любые другие ZIP-контейнеры): `path`, при \
+             необходимости `offset`/`limit`; ответ содержит `entries`, `total_entries`, \
+             `next_offset`, `eof`. `platform_zip_read` — чтение одной текстовой записи \
+             UTF-8 по точному имени `entry` из списка, постранично `offset`/`limit` в \
+             байтах; продолжай с `next_offset`, пока `eof` не станет true. Оба инструмента \
+             только читают: распаковки на диск и создания архивов нет, бинарные, шифрованные \
+             записи и записи больше 16 МиБ недоступны."
+                .to_string(),
+        );
+        lines.push(
+            "- `platform_markdown_to_docx` — платформенный экспорт markdown в Word `.docx` \
+             без пакетного конвертера: `input` (исходный `.md`) и `output` (`.docx`), оба \
+             относительные внутри рабочей папки. Понимает заголовки, абзацы, `**жирный**`, \
+             `*курсив*`, inline-код, ссылки, маркированные и нумерованные списки, цитаты, \
+             блоки кода, GFM-таблицы и картинки отдельной строкой `![Подпись](путь)` \
+             относительно входного файла внутри рабочей папки. Существующий `output` \
+             заменяется только при `overwrite: true`; запись требует подтверждения по \
+             политике записи. Это отдельный инструмент: пакетные конвертеры приложений \
+             (например, `platform_docx_export` у office-pro) продолжают работать как раньше."
+                .to_string(),
+        );
     }
     if memory_enabled {
         lines.push(
@@ -4517,6 +4561,12 @@ mod tests {
         assert!(prompt.contains("platform_delete_file"));
         assert!(prompt.contains("platform_json_get"));
         assert!(prompt.contains("platform_csv_read"));
+        assert!(prompt.contains("platform_copy_file"));
+        assert!(prompt.contains("platform_append_file"));
+        assert!(prompt.contains("file_bytes"));
+        assert!(prompt.contains("platform_zip_list"));
+        assert!(prompt.contains("platform_zip_read"));
+        assert!(prompt.contains("platform_markdown_to_docx"));
         assert!(prompt.contains("platform_artifact_read"));
         assert!(prompt.contains("platform_calculate"));
         assert!(prompt.contains("truncated"));
