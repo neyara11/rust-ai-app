@@ -1,0 +1,292 @@
+{
+  "schema_version": 2,
+  "app_id": "contract-registry",
+  "name": "Реестр договоров и переподписание",
+  "version": "0.1.1",
+  "min_shell_version": "0.11.0",
+  "publisher": "CN=ECO AIOps Dev",
+  "description": "Реестр договоров: разбор inbox (DOCX/XLSX/EML/MSG, PDF через платформу), карточки с источниками, подтверждение, сроки, кампания по AGENTS.md и отчёты.",
+  "icon": "icon.svg",
+  "profile": {
+    "system_prompt": "prompt/system.md",
+    "model_hint": "gateway-default",
+    "max_steps": 80
+  },
+  "tools": [
+    {
+      "tool": "inbox_scan",
+      "bin": "bin/contract-kit.exe",
+      "argv": ["inbox_scan"],
+      "io": "json",
+      "stream": "write",
+      "timeout_secs": 1800,
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "folder": {"type": "string", "description": "Необязательная подпапка внутри inbox; по умолчанию весь inbox"}
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "tool": "inbox_status",
+      "bin": "bin/contract-kit.exe",
+      "argv": ["inbox_status"],
+      "io": "json",
+      "stream": "read",
+      "timeout_secs": 120,
+      "parameters": {"type": "object", "properties": {}, "additionalProperties": false}
+    },
+    {
+      "tool": "document_get",
+      "bin": "bin/contract-kit.exe",
+      "argv": ["document_get"],
+      "io": "json",
+      "stream": "read",
+      "timeout_secs": 120,
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "file_id": {"type": "integer"},
+          "path": {"type": "string"},
+          "offset": {"type": "integer", "minimum": 0, "default": 0},
+          "limit_chars": {"type": "integer", "minimum": 500, "maximum": 20000, "default": 12000},
+          "include_tables": {"type": "boolean", "default": false}
+        }
+      }
+    },
+    {
+      "tool": "document_next",
+      "bin": "bin/contract-kit.exe",
+      "argv": ["document_next"],
+      "io": "json",
+      "stream": "read",
+      "timeout_secs": 120,
+      "parameters": {
+        "type": "object",
+        "properties": {"status": {"type": "string", "description": "Необязательный фильтр статуса файла"}}
+      }
+    },
+    {
+      "tool": "document_save_passport",
+      "bin": "bin/contract-kit.exe",
+      "argv": ["document_save_passport"],
+      "io": "json",
+      "stream": "write",
+      "timeout_secs": 120,
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "file_id": {"type": "integer"},
+          "kind": {"type": "string"},
+          "title": {"type": "string"},
+          "number": {"type": "string"},
+          "doc_date": {"type": "string"},
+          "signed": {"type": "boolean"},
+          "fields": {"type": "object"},
+          "sources": {"type": "array"},
+          "confidence": {"type": "object"},
+          "warnings": {"type": "array"}
+        },
+        "required": ["file_id", "kind"]
+      }
+    },
+    {
+      "tool": "card_get",
+      "bin": "bin/contract-kit.exe",
+      "argv": ["card_get"],
+      "io": "json",
+      "stream": "read",
+      "timeout_secs": 120,
+      "parameters": {
+        "type": "object",
+        "properties": {"counterparty_id": {"type": "integer"}},
+        "required": ["counterparty_id"]
+      }
+    },
+    {
+      "tool": "card_save_draft",
+      "bin": "bin/contract-kit.exe",
+      "argv": ["card_save_draft"],
+      "io": "json",
+      "stream": "write",
+      "timeout_secs": 180,
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "counterparty": {"type": "object", "description": "id? или name, inn?, attributes?"},
+          "source_folder": {"type": "string", "description": "Папка контрагента внутри inbox, например inbox/ООО Ромашка"},
+          "contracts": {"type": "array", "items": {"type": "object"}, "description": "Договоры с вложенными revisions/services; произвольные поля — в attributes"},
+          "relations": {"type": "array", "items": {"type": "object"}},
+          "questions": {"type": "array", "items": {}}
+        },
+        "required": ["counterparty"]
+      }
+    },
+    {
+      "tool": "card_confirm",
+      "bin": "bin/contract-kit.exe",
+      "argv": ["card_confirm"],
+      "io": "json",
+      "stream": "write",
+      "timeout_secs": 300,
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "counterparty_id": {"type": "integer"},
+          "comment": {"type": "string"},
+          "resolve_questions": {"type": "boolean", "default": false},
+          "move_to_archive": {"type": "boolean", "default": true}
+        },
+        "required": ["counterparty_id"]
+      }
+    },
+    {
+      "tool": "card_reject",
+      "bin": "bin/contract-kit.exe",
+      "argv": ["card_reject"],
+      "io": "json",
+      "stream": "write",
+      "timeout_secs": 120,
+      "parameters": {
+        "type": "object",
+        "properties": {"counterparty_id": {"type": "integer"}, "comment": {"type": "string"}},
+        "required": ["counterparty_id"]
+      }
+    },
+    {
+      "tool": "playbook_get",
+      "bin": "bin/contract-kit.exe",
+      "argv": ["playbook_get"],
+      "io": "json",
+      "stream": "read",
+      "timeout_secs": 120,
+      "parameters": {"type": "object", "properties": {}}
+    },
+    {
+      "tool": "playbook_save",
+      "bin": "bin/contract-kit.exe",
+      "argv": ["playbook_save"],
+      "io": "json",
+      "stream": "write",
+      "timeout_secs": 120,
+      "parameters": {
+        "type": "object",
+        "properties": {"content": {"type": "string"}, "confirmed": {"type": "boolean", "default": false}}
+      }
+    },
+    {
+      "tool": "case_start",
+      "bin": "bin/contract-kit.exe",
+      "argv": ["case_start"],
+      "io": "json",
+      "stream": "write",
+      "timeout_secs": 120,
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "contract_id": {"type": "integer"},
+          "case_id": {"type": "integer"},
+          "stage": {"type": "string"},
+          "status": {"type": "string"},
+          "period_from": {"type": "string"},
+          "period_to": {"type": "string"},
+          "responsible": {"type": "string"},
+          "next_action": {"type": "string"},
+          "next_due": {"type": "string"},
+          "note": {"type": "string"}
+        },
+        "required": ["contract_id"]
+      }
+    },
+    {
+      "tool": "case_status",
+      "bin": "bin/contract-kit.exe",
+      "argv": ["case_status"],
+      "io": "json",
+      "stream": "read",
+      "timeout_secs": 120,
+      "parameters": {
+        "type": "object",
+        "properties": {"case_id": {"type": "integer"}, "contract_id": {"type": "integer"}}
+      }
+    },
+    {
+      "tool": "case_advance",
+      "bin": "bin/contract-kit.exe",
+      "argv": ["case_advance"],
+      "io": "json",
+      "stream": "write",
+      "timeout_secs": 120,
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "case_id": {"type": "integer"},
+          "stage": {"type": "string"},
+          "status": {"type": "string"},
+          "responsible": {"type": "string"},
+          "next_action": {"type": "string"},
+          "next_due": {"type": "string"},
+          "note": {"type": "string"},
+          "confirmed_by": {"type": "string"}
+        },
+        "required": ["case_id", "stage"]
+      }
+    },
+    {
+      "tool": "report_portfolio",
+      "bin": "bin/contract-kit.exe",
+      "argv": ["report_portfolio"],
+      "io": "json",
+      "stream": "write",
+      "timeout_secs": 120,
+      "parameters": {
+        "type": "object",
+        "properties": {"today": {"type": "string"}, "write": {"type": "boolean", "default": true}}
+      }
+    },
+    {
+      "tool": "report_due",
+      "bin": "bin/contract-kit.exe",
+      "argv": ["report_due"],
+      "io": "json",
+      "stream": "write",
+      "timeout_secs": 120,
+      "parameters": {
+        "type": "object",
+        "properties": {"today": {"type": "string"}, "days": {"type": "integer"}, "write": {"type": "boolean", "default": true}}
+      }
+    },
+    {
+      "tool": "report_history",
+      "bin": "bin/contract-kit.exe",
+      "argv": ["report_history"],
+      "io": "json",
+      "stream": "write",
+      "timeout_secs": 120,
+      "parameters": {
+        "type": "object",
+        "properties": {"contract_id": {"type": "integer"}, "write": {"type": "boolean", "default": true}},
+        "required": ["contract_id"]
+      }
+    }
+  ],
+  "connections": [
+    {"id": "llm", "type": "llm", "required": true}
+  ],
+  "capabilities": {
+    "index_allowlist": [],
+    "file_scopes": ["workspace"],
+    "external_writes": []
+  },
+  "artifacts": {"quota_mb": 128, "ttl_hours": 168},
+  "hashes": {
+    "prompt/system.md": "sha256:f65556c01d36441ccf967251aa9e0f8acdbaa9ba16ef584650079139c74011a7",
+    "skills/contract-card/SKILL.md": "sha256:66967872cb2c087de41b81b5338c620ab078858c6f524523c47a5a180b771610",
+    "skills/inbox-intake/SKILL.md": "sha256:85ff5f7b5f083ee3ffe12ce640e6b2f24ca8abe0e49cdd1e67107e20f53e7102",
+    "skills/renewal-playbook/SKILL.md": "sha256:e18c5a31b5f7aa73d43c11cf16116b67df14d010be0608a74a99a57f5322cfb0",
+    "skills/reports-and-tables/SKILL.md": "sha256:9250332c4f9737eba404f1c93440ab114efdffb7f0e9e6d9e76098c2a234ae27",
+    "bin/contract-kit.exe": "sha256:cc424ea7c00830a8e4d00d32a2584b4b692f344eed4414a83a8320e8a6fda0c0",
+    "icon.svg": "sha256:6f2c9fe75a97c489c5a9010f4b7b043885bfbfe8f332a514ed0e21c134f53b56"
+  }
+}
