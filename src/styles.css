@@ -2754,11 +2754,15 @@ button:focus-visible,
 
 .chat-question-option {
   display: flex;
+  flex-direction: row;
   align-items: flex-start;
   gap: 8px;
   padding: 5px 6px;
   border-radius: 7px;
   cursor: pointer;
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 500;
   line-height: 1.4;
   overflow-wrap: anywhere;
 }
@@ -2768,8 +2772,19 @@ button:focus-visible,
 }
 
 .chat-question-option input {
-  margin-top: 3px;
+  width: auto;
+  padding: 0;
+  margin: 3px 0 0;
+  border: 0;
+  background: transparent;
+  box-shadow: none;
   flex: none;
+  accent-color: var(--accent);
+}
+
+.chat-question-option span {
+  flex: 1;
+  min-width: 0;
 }
 
 .chat-question-input {
