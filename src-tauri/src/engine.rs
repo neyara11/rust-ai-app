@@ -1718,7 +1718,11 @@ fn build_config(
                 },
                 // Keep tools on the provider's native list: the platform owns
                 // naming, permissions and audit.
-                "codemode": false
+                "codemode": false,
+                // opencode's default MCP request timeout is far shorter than a
+                // user-driven form. Keep it above ask_user's 30-minute wait so
+                // the tool result can return in the same turn.
+                "timeout": 1_860_000
             }),
         );
     }
