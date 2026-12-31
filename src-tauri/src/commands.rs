@@ -1,4 +1,4 @@
-﻿use crate::artifacts;
+use crate::artifacts;
 use crate::config::{self, UserConfig};
 use crate::error::{msg, Error, Result};
 use crate::manifest;
@@ -205,6 +205,7 @@ fn emit_busy_cleared(app: &tauri::AppHandle, removed: Vec<(String, u64)>) {
 
 fn clear_pending_for_session(app: &tauri::AppHandle, app_id: &str, session_id: &str) {
     let state = app.state::<AppState>();
+    crate::ask_user::cancel_app(&state.home, app_id);
     let removed: Vec<PendingPermission> = {
         let Ok(mut pending) = state.pending_permissions.lock() else {
             return;
@@ -225,6 +226,7 @@ fn clear_pending_for_session(app: &tauri::AppHandle, app_id: &str, session_id: &
 
 fn clear_pending_for_app(app: &tauri::AppHandle, app_id: &str) {
     let state = app.state::<AppState>();
+    crate::ask_user::cancel_app(&state.home, app_id);
     let removed: Vec<PendingPermission> = {
         let Ok(mut pending) = state.pending_permissions.lock() else {
             return;
@@ -2665,6 +2667,38 @@ pub fn chat_pending_permissions(
         .unwrap_or_default();
     items.sort_by_key(|item| item.created);
     items
+}
+
+/// Open `platform_ask_user` forms for this app. The proxy writes requests to
+/// the mailbox and blocks; the form is rebuilt from these files after a reload
+/// or a missed event, exactly like pending permissions.
+#[tauri::command(rename_all = "snake_case")]
+pub fn chat_pending_questions(
+    state: tauri::State<'_, AppState>,
+    app_id: String,
+) -> Vec<crate::ask_user::QuestionRequest> {
+    crate::ask_user::pending(&state.home, &app_id)
+}
+
+/// Operator submitted the question form. The backend validates every answer
+/// against the original schema and wakes the waiting MCP proxy.
+#[tauri::command(rename_all = "snake_case")]
+pub fn chat_answer_question(
+    state: tauri::State<'_, AppState>,
+    app_id: String,
+    question_id: String,
+    answers: serde_json::Value,
+) -> Result<()> {
+    crate::ask_user::answer(&state.home, &app_id, &question_id, &answers)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn chat_cancel_question(
+    state: tauri::State<'_, AppState>,
+    app_id: String,
+    question_id: String,
+) -> Result<()> {
+    crate::ask_user::cancel(&state.home, &app_id, &question_id)
 }
 
 #[tauri::command(rename_all = "snake_case")]

@@ -249,6 +249,17 @@ pub fn tool_map_with_memory(app: &Manifest, memory_enabled: bool) -> BTreeMap<St
             bin_sha256: None,
         },
     );
+    insert_tool(
+        &mut map,
+        ToolInfo {
+            action: "platform_ask_user".to_string(),
+            tool: "ask_user".to_string(),
+            stream: "read".to_string(),
+            package_exec: false,
+            bin: None,
+            bin_sha256: None,
+        },
+    );
 
     for (name, stream) in [
         ("artifact_list", "read"),

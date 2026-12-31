@@ -2029,6 +2029,19 @@ fn platform_tools_prompt(
             .to_string(),
     );
     lines.push(
+        "- `platform_ask_user` — показать пользователю структурированную форму с вопросами \
+         (`questions`: до 8 вопросов, у каждого `id`, `header`, `question`, `options` с \
+         `label`/`description`, `multi_select`, `allow_custom`, `required`). Вызывай, когда \
+         для продолжения нужно решение человека: подтвердить карточку или связь, выбрать \
+         вариант, уточнить нечитаемое поле. Сначала прочитай доступные данные сам и спрашивай \
+         только недостающее; объединяй связанные вопросы в один вызов. Вызов ждёт ответа в том \
+         же ходе и возвращает `status`: `answered` с `answers[{id, selected, custom}]`, \
+         `cancelled` (пользователь закрыл форму или ход остановлен) или `timeout`. Не считай \
+         вопрос отвеченным без ответа пользователя; не используй форму для запроса паролей и \
+         секретов и как замену штатному подтверждению опасных действий."
+            .to_string(),
+    );
+    lines.push(
         "- `platform_artifact_list`, `platform_artifact_search`, `platform_artifact_read` \
          — дампы сессий и полный вывод крупных tool-результатов. Если инструмент вернул \
          `truncated`, не считай `preview` полным ответом: дочитай через \
@@ -3871,6 +3884,78 @@ fn prune_attachments(dir: &Path) {
     }
 }
 
+/// Best-effort transcript of a completed `platform_ask_user` call for the chat
+/// log. Falls back to the usual `tool -> status` line when the engine did not
+/// retain the tool input/output.
+fn ask_user_history_summary(part: &Value, name: &str, status: &str) -> Option<String> {
+    let questions = part
+        .pointer("/state/input")
+        .and_then(|input| input.get("questions"))
+        .and_then(Value::as_array)?;
+    let mut lines = vec![format!("{name} -> {status}")];
+    let output = part
+        .pointer("/state/output")
+        .and_then(Value::as_str)
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok());
+    if let Some(output) = output {
+        match output.get("status").and_then(Value::as_str) {
+            Some("answered") => {
+                let answers = output.get("answers").and_then(Value::as_array)?;
+                for (index, question) in questions.iter().enumerate() {
+                    let id = question
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                        .unwrap_or_else(|| format!("q{}", index + 1));
+                    let title = question
+                        .get("header")
+                        .and_then(Value::as_str)
+                        .filter(|value| !value.trim().is_empty())
+                        .or_else(|| question.get("question").and_then(Value::as_str))
+                        .unwrap_or(&id);
+                    let answer = answers
+                        .iter()
+                        .find(|item| item.get("id").and_then(Value::as_str) == Some(id.as_str()));
+                    let mut parts = answer
+                        .and_then(|item| item.get("selected"))
+                        .and_then(Value::as_array)
+                        .map(|items| {
+                            items
+                                .iter()
+                                .filter_map(Value::as_str)
+                                .map(str::to_string)
+                                .collect::<Vec<_>>()
+                        })
+                        .unwrap_or_default();
+                    if let Some(custom) = answer
+                        .and_then(|item| item.get("custom"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                    {
+                        parts.push(custom.to_string());
+                    }
+                    let answer_text = if parts.is_empty() {
+                        "(без ответа)".to_string()
+                    } else {
+                        parts.join("; ")
+                    };
+                    let question_text = question
+                        .get("question")
+                        .and_then(Value::as_str)
+                        .unwrap_or(title);
+                    lines.push(format!("Вопрос: {question_text}"));
+                    lines.push(format!("Ответ: {answer_text}"));
+                }
+            }
+            Some("cancelled") => lines.push("Пользователь закрыл форму без ответа.".to_string()),
+            Some("timeout") => lines.push("Пользователь не ответил за отведённое время.".to_string()),
+            _ => {}
+        }
+    }
+    Some(lines.join("\n"))
+}
+
 pub fn parse_history(raw: &Value) -> Vec<ChatItem> {
     let mut items = Vec::new();
     let Some(messages) = raw.as_array() else {
@@ -3950,7 +4035,13 @@ pub fn parse_history(raw: &Value) -> Vec<ChatItem> {
                             .and_then(|s| s.get("status"))
                             .and_then(Value::as_str)
                             .unwrap_or("called");
-                        tools.push(format!("{name} -> {status}"));
+                        let line = if name == "platform_ask_user" || name == "ask_user" {
+                            ask_user_history_summary(part, &name, status)
+                                .unwrap_or_else(|| format!("{name} -> {status}"))
+                        } else {
+                            format!("{name} -> {status}")
+                        };
+                        tools.push(line);
                     }
                     _ => {}
                 }
@@ -5427,6 +5518,47 @@ mod tests {
         assert!(result.is_err());
         assert_eq!(message_calls.load(Ordering::Relaxed), 1);
         assert_eq!(revert_calls.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn ask_user_history_shows_questions_and_answers() {
+        let raw = json!([{
+            "info": { "role": "assistant" },
+            "parts": [{
+                "type": "tool",
+                "tool": "platform_ask_user",
+                "state": {
+                    "status": "completed",
+                    "input": { "questions": [
+                        { "header": "Продление", "question": "Что делаем с договором?", "options": [{ "label": "Продлить" }] },
+                        { "id": "comment", "question": "Комментарий", "required": false }
+                    ] },
+                    "output": "{\"status\":\"answered\",\"answers\":[{\"id\":\"q1\",\"selected\":[\"Продлить\"],\"custom\":\"\"},{\"id\":\"comment\",\"selected\":[],\"custom\":\"с 1 января\"}]}"
+                }
+            }]
+        }]);
+        let items = parse_history(&raw);
+        let tool = items.iter().find(|item| item.kind == "tool").unwrap();
+        assert!(tool.text.contains("platform_ask_user -> completed"));
+        assert!(tool.text.contains("Вопрос: Что делаем с договором?"));
+        assert!(tool.text.contains("Ответ: Продлить"));
+        assert!(tool.text.contains("Вопрос: Комментарий"));
+        assert!(tool.text.contains("Ответ: с 1 января"));
+
+        let cancelled = json!([{
+            "info": { "role": "assistant" },
+            "parts": [{
+                "type": "tool",
+                "tool": "platform_ask_user",
+                "state": {
+                    "status": "completed",
+                    "input": { "questions": [{ "question": "Продолжить?" }] },
+                    "output": "{\"status\":\"cancelled\"}"
+                }
+            }]
+        }]);
+        let items = parse_history(&cancelled);
+        assert!(items[0].text.contains("закрыл форму без ответа"));
     }
 }
 

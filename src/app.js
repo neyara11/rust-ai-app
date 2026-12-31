@@ -463,6 +463,9 @@ const ctx = {
   attachments: [],
   pendingPermissions: [],
   resolvedPermissionIds: new Set(),
+  pendingQuestions: [],
+  resolvedQuestionIds: new Set(),
+  questionRenderedId: null,
   chatNotices: [],
   turnStartedAt: null,
   chatStart: null,
@@ -2821,7 +2824,7 @@ function startPendingPoll() {
   if (pendingPoll) return;
   pendingPoll = setInterval(() => {
     guard(refreshPendingPermissions);
-  }, 5000);
+  }, 1000);
 }
 
 function stopPendingPoll() {
@@ -2856,6 +2859,7 @@ async function refreshPendingPermissions() {
   ];
   if (ctx.resolvedPermissionIds.size > 200) ctx.resolvedPermissionIds.clear();
   renderPermissionPrompt();
+  guard(refreshPendingQuestions);
 }
 
 function setBusy(on, startedAt) {
@@ -2887,6 +2891,9 @@ function setBusy(on, startedAt) {
     clearInterval(busyTimer);
     busyTimer = null;
     stopPendingPoll();
+    ctx.pendingQuestions = [];
+    ctx.questionRenderedId = null;
+    renderQuestionPrompt();
     renderThinking();
   }
   const compact = $("chat-compact");
@@ -4375,6 +4382,200 @@ function bindPermissionUi() {
     const button = event.target.closest("[data-permission]");
     if (!button || button.disabled) return;
     resolvePermission(button.dataset.permission);
+  });
+}
+
+function questionsForThisApp() {
+  return (ctx.pendingQuestions || []).filter(
+    (item) => item && item.app_id === ctx.appId && !ctx.resolvedQuestionIds.has(item.id),
+  );
+}
+
+async function refreshPendingQuestions() {
+  if (!ctx.appId || !ctx.chatId) return;
+  const appId = ctx.appId;
+  const chatId = ctx.chatId;
+  let items = [];
+  try {
+    items = await invoke("chat_pending_questions", { app_id: appId });
+  } catch (_) {
+    return;
+  }
+  if (ctx.appId !== appId || ctx.chatId !== chatId) return;
+  const server = (Array.isArray(items) ? items : []).filter(
+    (item) => item && item.id && !ctx.resolvedQuestionIds.has(item.id),
+  );
+  ctx.pendingQuestions = server;
+  if (ctx.resolvedQuestionIds.size > 200) ctx.resolvedQuestionIds.clear();
+  renderQuestionPrompt();
+}
+
+function renderQuestionPrompt() {
+  const box = $("chat-question");
+  if (!box) return;
+  const pending = questionsForThisApp();
+  const signature = pending.length ? pending[0].id : "";
+  if (signature === ctx.questionRenderedId) {
+    if (!signature) {
+      box.hidden = true;
+      box.innerHTML = "";
+    }
+    return;
+  }
+  ctx.questionRenderedId = signature;
+  if (!pending.length) {
+    box.hidden = true;
+    box.innerHTML = "";
+    return;
+  }
+  const item = pending[0];
+  const parts = [];
+  for (const q of item.questions || []) {
+    const fieldId = `cq-${item.id}-${q.id}`;
+    const options = (q.options || [])
+      .map((option) => {
+        const type = q.multi_select ? "checkbox" : "radio";
+        const description = option.description
+          ? ` <span class="muted small">— ${esc(option.description)}</span>`
+          : "";
+        return `<label class="chat-question-option"><input type="${type}" name="${esc(fieldId)}" value="${esc(option.label)}" data-question-id="${esc(q.id)}" data-question-option="${esc(option.label)}"><span><strong>${esc(option.label)}</strong>${description}</span></label>`;
+      })
+      .join("");
+    const custom =
+      q.allow_custom || !(q.options || []).length
+        ? `<textarea class="chat-question-input" rows="2" maxlength="4000" data-question-id="${esc(q.id)}" data-question-custom="${esc(q.id)}" placeholder="Свой ответ…"></textarea>`
+        : "";
+    const header = q.header
+      ? `<span class="chat-question-header">${esc(q.header)}${q.required ? " *" : ""}</span>`
+      : "";
+    parts.push(
+      `<fieldset class="chat-question-fieldset" data-question-field="${esc(q.id)}"><legend>${header}${esc(q.question)}</legend>${options}${custom}</fieldset>`,
+    );
+  }
+  const more =
+    pending.length > 1 ? `<span class="badge">ещё ${pending.length - 1}</span>` : "";
+  box.innerHTML = `
+    <div class="chat-question-head">
+      <strong>Агент задаёт вопрос</strong>
+      <span class="badge">нужно ваше решение</span>
+      ${more}
+    </div>
+    <form id="chat-question-form" novalidate>
+      <div id="chat-question-error" class="chat-question-error" role="alert" hidden></div>
+      ${parts.join("")}
+      <div class="row-actions chat-question-actions">
+        <button class="ghost small" type="button" data-question-cancel>Закрыть без ответа</button>
+        <button class="small" type="submit">Ответить</button>
+      </div>
+    </form>`;
+  box.hidden = false;
+}
+
+function showQuestionError(message) {
+  const error = $("chat-question-error");
+  if (!error) return;
+  error.textContent = message;
+  error.hidden = false;
+}
+
+function collectQuestionAnswers(item) {
+  const box = $("chat-question");
+  const answers = [];
+  if (!box) return answers;
+  for (const q of item.questions || []) {
+    const selected = Array.from(
+      box.querySelectorAll(
+        `input[data-question-id="${q.id}"][data-question-option]:checked`,
+      ),
+    ).map((input) => input.value);
+    const customInput = box.querySelector(`[data-question-custom="${q.id}"]`);
+    answers.push({
+      id: q.id,
+      selected,
+      custom: customInput ? customInput.value.trim() : "",
+    });
+  }
+  return answers;
+}
+
+async function submitQuestionForm() {
+  const item = questionsForThisApp()[0];
+  const box = $("chat-question");
+  if (!item || !box) return;
+  const answers = collectQuestionAnswers(item);
+  for (let index = 0; index < (item.questions || []).length; index += 1) {
+    const q = item.questions[index];
+    const answer = answers[index];
+    if (q.required && !answer.selected.length && !answer.custom) {
+      showQuestionError(`Ответьте на вопрос: ${q.header || q.question}`);
+      const field = box.querySelector(`[data-question-field="${q.id}"]`);
+      const focusable = field && field.querySelector("input, textarea");
+      if (focusable) focusable.focus();
+      return;
+    }
+  }
+  const button = box.querySelector('#chat-question-form button[type="submit"]');
+  const cancel = box.querySelector("[data-question-cancel]");
+  if (button) button.disabled = true;
+  if (cancel) cancel.disabled = true;
+  try {
+    await invoke("chat_answer_question", {
+      app_id: item.app_id,
+      question_id: item.id,
+      answers,
+    });
+    ctx.resolvedQuestionIds.add(item.id);
+    ctx.pendingQuestions = (ctx.pendingQuestions || []).filter((entry) => entry.id !== item.id);
+    ctx.questionRenderedId = null;
+    renderQuestionPrompt();
+  } catch (error) {
+    if (button) button.disabled = false;
+    if (cancel) cancel.disabled = false;
+    showQuestionError(String(error));
+  }
+}
+
+async function cancelQuestionForm() {
+  const item = questionsForThisApp()[0];
+  const box = $("chat-question");
+  if (!item || !box) return;
+  const cancel = box.querySelector("[data-question-cancel]");
+  if (cancel) cancel.disabled = true;
+  try {
+    await invoke("chat_cancel_question", {
+      app_id: item.app_id,
+      question_id: item.id,
+    });
+    ctx.resolvedQuestionIds.add(item.id);
+    ctx.pendingQuestions = (ctx.pendingQuestions || []).filter((entry) => entry.id !== item.id);
+    ctx.questionRenderedId = null;
+    renderQuestionPrompt();
+  } catch (error) {
+    if (cancel) cancel.disabled = false;
+    showQuestionError(String(error));
+  }
+}
+
+function bindQuestionUi() {
+  const box = $("chat-question");
+  if (!box) return;
+  box.addEventListener("submit", (event) => {
+    if (!event.target || event.target.id !== "chat-question-form") return;
+    event.preventDefault();
+    submitQuestionForm();
+  });
+  box.addEventListener("click", (event) => {
+    const button = event.target.closest("[data-question-cancel]");
+    if (!button || button.disabled) return;
+    cancelQuestionForm();
+  });
+  box.addEventListener("input", () => {
+    const error = $("chat-question-error");
+    if (error) error.hidden = true;
+  });
+  box.addEventListener("change", () => {
+    const error = $("chat-question-error");
+    if (error) error.hidden = true;
   });
 }
 
@@ -7083,6 +7284,7 @@ async function init() {
   bindChatEvents();
   bindUnreadEvents();
   bindPermissionUi();
+  bindQuestionUi();
   bindMessageSearchUi();
   bindPromptNavUi();
   bindTemplatesUi();

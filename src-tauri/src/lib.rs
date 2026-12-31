@@ -1,6 +1,7 @@
 pub mod artifacts;
 pub mod allowlist;
 pub mod archive;
+pub mod ask_user;
 pub mod calculator;
 pub mod commands;
 pub mod config;
@@ -182,6 +183,9 @@ pub fn run() {
             commands::chat_stop,
             commands::chat_permission,
             commands::chat_pending_permissions,
+            commands::chat_pending_questions,
+            commands::chat_answer_question,
+            commands::chat_cancel_question,
             commands::permission_grants,
             commands::permission_revoke_grant,
         ])
@@ -193,6 +197,7 @@ pub fn run() {
 /// crash, and expired or orphaned session data.
 pub fn startup_sweep(home: &std::path::Path) {
     identity::sweep(home);
+    ask_user::sweep(home);
     let policy = config::policy(home);
     for app in registry::list(home) {
         let root = artifacts::sessions_root(home, &app.app_id);

@@ -68,6 +68,8 @@ const FILE_TOOLS: &[&str] = &[
 const ARTIFACT_TOOLS: &[&str] = &["artifact_list", "artifact_search", "artifact_read"];
 /// Platform-owned, always-on arithmetic. No package files or workspace access.
 const CALCULATE_TOOL: &str = "calculate";
+/// Platform-owned question form for the operator. Available to every app with a chat.
+const ASK_USER_TOOL: &str = "ask_user";
 /// Platform-owned fact memory, enabled per app. Scope is bound by the gateway.
 const MEMORY_TOOLS: &[&str] = &[
     "memory_save",
@@ -694,6 +696,7 @@ pub fn gateway_tool_names(
 
     // A stateless built-in: every app gets it without declaring a capability.
     out.push(CALCULATE_TOOL.to_string());
+    out.push(ASK_USER_TOOL.to_string());
 
     if memory_enabled {
         for name in MEMORY_TOOLS {
@@ -717,6 +720,7 @@ enum Route {
     Files,
     Artifacts,
     Calculate,
+    AskUser,
     Memory,
     /// Platform-owned skill loader: reads `skills/<name>/SKILL.md` from the
     /// signed package. Exposed only when the package ships skills.
@@ -944,6 +948,8 @@ impl Proxy {
         // platform-owned implementation with an executable of the same name.
         self.routes.insert(CALCULATE_TOOL.to_string(), Route::Calculate);
         tools.push(calculate_spec());
+        self.routes.insert(ASK_USER_TOOL.to_string(), Route::AskUser);
+        tools.push(ask_user_spec());
 
         // App-provided executables (the package owns them).
         for tool in self.app.tools.clone() {
@@ -1588,7 +1594,7 @@ impl Proxy {
         }
         let started = Instant::now();
         let result_limit = match &route {
-            Route::Files | Route::Skill | Route::Artifacts | Route::Calculate | Route::Memory => {
+            Route::Files | Route::Skill | Route::Artifacts | Route::Calculate | Route::AskUser | Route::Memory => {
                 MAX_READ_BYTES + RESULT_ENVELOPE_MARGIN
             }
             _ => mcp::MAX_RESPONSE_BYTES,
@@ -1601,6 +1607,7 @@ impl Proxy {
             }
             Route::Skill => skill_call(&self.app, &self.package_dir, &arguments),
             Route::Calculate => calculate_call(&arguments),
+            Route::AskUser => crate::ask_user::ask(&self.home, &self.app.app_id, &self.app.version, &arguments),
             Route::Remote { server, tool } => {
                 self.remote_call(server, tool, arguments.clone(), &request_id)
             }
@@ -1723,6 +1730,7 @@ impl Proxy {
             Route::Skill => ("skills".to_string(), name.to_string()),
             Route::Artifacts => ("artifacts".to_string(), name.to_string()),
             Route::Calculate => ("calculator".to_string(), name.to_string()),
+            Route::AskUser => ("ask_user".to_string(), name.to_string()),
             Route::Package { tool, .. } => ("package".to_string(), tool.clone()),
             Route::Remote { server, tool } => (server.clone(), tool.clone()),
         };
@@ -1765,6 +1773,7 @@ impl Proxy {
             Route::Skill => ("skills".to_string(), name.to_string()),
             Route::Artifacts => ("artifacts".to_string(), name.to_string()),
             Route::Calculate => ("calculator".to_string(), name.to_string()),
+            Route::AskUser => ("ask_user".to_string(), name.to_string()),
             Route::Package { tool, .. } => ("package".to_string(), tool.clone()),
             Route::Remote { server, tool } => (server.clone(), tool.clone()),
         };
@@ -2354,6 +2363,53 @@ fn calculate_spec() -> Value {
                 }
             },
             "required": ["expression"],
+            "additionalProperties": false
+        }
+    })
+}
+
+fn ask_user_spec() -> Value {
+    json!({
+        "name": "ask_user",
+        "description": "Задать пользователю структурированную форму с вопросами и дождаться ответа в этом же ходе. Используй, когда для продолжения не хватает решения человека: подтверждение карточки/связи, выбор варианта, уточнение нечитаемого поля. Вопросы приходят пользователю карточкой в чате; ответ возвращается как {\"status\":\"answered\",\"answers\":[{\"id\",\"selected\":[...],\"custom\":\"...\"}]} либо {\"status\":\"cancelled\"|\"timeout\"}. Сначала прочитай доступные данные сам и спрашивай только недостающее; не задавай вопросы пачками без необходимости и никогда не запрашивай пароли и секреты. Форма — не замена подтверждению опасных действий платформой.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "questions": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 8,
+                    "description": "От 1 до 8 вопросов; лучше объединять связанные уточнения в один вызов",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "id": { "type": "string", "description": "Необязательный идентификатор ответа (латиница, цифры, '-', '_', '.'); по умолчанию q1, q2…" },
+                            "header": { "type": "string", "description": "Короткий заголовок вопроса, до 120 символов" },
+                            "question": { "type": "string", "description": "Текст вопроса, до 2000 символов" },
+                            "options": {
+                                "type": "array",
+                                "maxItems": 12,
+                                "description": "Варианты выбора; пустой список — только свободный ввод",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "label": { "type": "string", "description": "Текст варианта, до 200 символов" },
+                                        "description": { "type": "string", "description": "Необязательное пояснение, до 500 символов" }
+                                    },
+                                    "required": ["label"],
+                                    "additionalProperties": false
+                                }
+                            },
+                            "multi_select": { "type": "boolean", "default": false, "description": "true — можно выбрать несколько вариантов" },
+                            "allow_custom": { "type": "boolean", "default": true, "description": "Разрешить свой текстовый ответ" },
+                            "required": { "type": "boolean", "default": true, "description": "Обязателен ли ответ; false — вопрос можно пропустить" }
+                        },
+                        "required": ["question"],
+                        "additionalProperties": false
+                    }
+                }
+            },
+            "required": ["questions"],
             "additionalProperties": false
         }
     })
@@ -3315,6 +3371,7 @@ mod tests {
         assert!(names.contains(&"artifact_read".to_string()));
         assert!(names.contains(&"artifact_search".to_string()));
         assert!(names.contains(&"calculate".to_string()));
+        assert!(names.contains(&"ask_user".to_string()));
 
         let mut app = test_manifest();
         app.capabilities.file_scopes.clear();
@@ -3332,6 +3389,7 @@ mod tests {
         // Dumps are the app's own output, so they stay available without files.
         assert!(names.contains(&"artifact_read".to_string()));
         assert!(names.contains(&"calculate".to_string()));
+        assert!(names.contains(&"ask_user".to_string()));
         let _ = fs::remove_dir_all(&empty);
     }
 
