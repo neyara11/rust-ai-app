@@ -309,6 +309,9 @@ pub fn tool_map_with_memory(app: &Manifest, memory_enabled: bool) -> BTreeMap<St
             ("zip_list", "read"),
             ("zip_read", "read"),
             ("markdown_to_docx", "write"),
+            ("pdf_info", "read"),
+            ("pdf_read", "read"),
+            ("pdf_render_pages", "read"),
         ] {
             insert_tool(
                 &mut map,

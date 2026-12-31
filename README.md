@@ -322,7 +322,7 @@ powershell -File tools\build-installer.ps1 -Trust   # сборка + dev-под�
 - Для офлайн-сборки нужны кеши Tauri `%LOCALAPPDATA%\tauri\{NSIS,WixTools314}`
   (WebView2 туда больше не скачивается). Альтернатива для корпоративного
   контура — `fixedRuntime` с локальной папкой рантайма.
-- Результат: NSIS-установщик `ECO AIOps_0.10.0_x64-setup.exe` в
+- Результат: NSIS-установщик `ECO AIOps_0.11.0_x64-setup.exe` в
   `src-tauri/target/release/bundle/nsis/`. `bundle.targets` — `["nsis"]`;
   MSI в релиз не собирается.
 - Подпись Authenticode для dev-сборки:
@@ -351,7 +351,10 @@ powershell -File tools\build-installer.ps1 -Trust   # сборка + dev-под�
 | `csv_read` | строки CSV (до 16 МиБ) в UTF-8, UTF-16 или офисных кодировках: `encoding` (`auto` по умолчанию, `utf-8`, `utf-16le`, `utf-16be`, `windows-1251`, `windows-1252`, `cp866`), `delimiter`, `has_header`, выбор `columns`, страницы `offset`/`limit`; возвращает `encoding`, `encoding_auto`, `encoding_source`, `warning` (при неоднозначном автоопределении), `columns`, `rows`, `total_rows`, `next_offset`, `eof`, `truncated`, ответ ≤ 40 КиБ. Исходный файл на диске не перекодируется |
 | `zip_list` | read-only список записей ZIP-контейнера из рабочей папки (`.zip`, `.difypkg` и др.) без распаковки: `path`, `offset`/`limit` (по умолчанию 200, максимум 500); возвращает `name`, `type`, `bytes`, `compressed_bytes`, `encrypted`, `total_entries`, `next_offset`, `eof`, `truncated` |
 | `zip_read` | read-only чтение одной текстовой записи UTF-8 из ZIP по точному имени `entry` и `path`: `offset`/`limit` в байтах (по умолчанию 40 КиБ, максимум 256 КиБ); возвращает `text`, `next_offset`, `eof`, `truncated`, `bytes`. Бинарные, шифрованные записи, каталоги и записи больше 16 МиБ отклоняются; на диск ничего не распаковывается |
-| `markdown_to_docx` | платформенный экспорт markdown → `.docx`: `input`, `output` (`.docx`), опционально `overwrite` (по умолчанию `false`); запись с подтверждением и аудитом. Заголовки, абзацы, `**жирный**`, `*курсив*`, inline-код, ссылки, списки, цитаты, блоки кода, GFM-таблицы, картинки PNG/JPEG/GIF/BMP отдельной строкой внутри рабочей папки. Отдельный инструмент, пакетные конвертеры `office-pro` не заменяет |
+| `pdf_info` | сведения о PDF из рабочей папки: число и размеры страниц, страницы с текстовым слоем и `needs_vision_pages`, метаданные; необязательный `password` |
+| `pdf_read` | постраничный текстовый слой (`pages`: `"1-3,5"` или массив, до 40 страниц); `geometry: true` добавляет `glyphs` с координатами символов для разбора таблиц; `max_chars` (по умолчанию 40 000) и `max_glyphs` (по умолчанию 3 000) ограничивают ответ |
+| `pdf_render_pages` | рендер до 8 страниц за вызов в PNG/JPEG через PDFium (`dpi` 72–200, по умолчанию 150, сторона до 2400 px); возвращает страницы как MCP image content для vision-модели; кэш в `.platform/pdf-cache` по SHA-256 файла, странице, DPI и формату |
+| `markdown_to_docx` | платформенный экспорт markdown → `.docx`: `input`, `output` (`.docx`), опционально `overwrite` (по умолчанию `false`); запись с подтверждением и аудитом. Заголовки, абзацы, `**жирный**`, `*курсив*`, inline-код, ссылки, списки, цитаты, блоки кода, GFM-таблицы, картинки PNG/JPEG/GIF/BMP/WebP/SVG отдельной строкой, блоки ```` ```mermaid ```` и ```` ```chart ```` — рендерятся офлайн во встроенные изображения Word. Ответ содержит `images`, `diagrams`, `charts`, `warnings`; невалидная схема остаётся исходным кодом с предупреждением. Отдельный инструмент, пакетные конвертеры `office-pro` не заменяет |
 | `docx_export` | пакетный exe приложения (например, `office-pro`/`office-kit`): markdown → `.docx`; остаётся без изменений и доступен под своим именем `platform_docx_export` |
 
 Пути только относительные. Абсолютные пути, `..` и выход за папку (включая symlink)

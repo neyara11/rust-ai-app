@@ -25,8 +25,11 @@ const OFFICE_REL: &str = "http://schemas.openxmlformats.org/officeDocument/2006/
 pub struct DocxStats {
     pub bytes: usize,
     pub images: usize,
+    pub diagrams: usize,
+    pub charts: usize,
     pub tables: usize,
     pub paragraphs: usize,
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -69,6 +72,9 @@ pub fn render(source: &Path, workspace: &Path) -> Result<RenderedDocx> {
         paragraphs: 0,
         tables: 0,
         images: 0,
+        diagrams: 0,
+        charts: 0,
+        warnings: Vec::new(),
         title: None,
         default_title,
         number_seq: None,
@@ -363,7 +369,7 @@ fn image_info(bytes: &[u8]) -> Result<ImageInfo> {
         }
         return msg("cannot read JPEG image dimensions");
     }
-    msg("unsupported image format: use PNG, JPEG, GIF or BMP")
+    msg("unsupported image format: use PNG, JPEG, GIF, BMP, WebP or SVG")
 }
 
 fn image_dimensions(ext: &'static str, width_px: u32, height_px: u32) -> Result<ImageInfo> {
@@ -375,6 +381,52 @@ fn image_dimensions(ext: &'static str, width_px: u32, height_px: u32) -> Result<
         width_px,
         height_px,
     })
+}
+
+fn svg_to_png(bytes: &[u8], raw: &str) -> Result<Vec<u8>> {
+    const MAX_SVG_SIDE: u32 = 4096;
+    let tree = resvg::usvg::Tree::from_data(bytes, &resvg::usvg::Options::default())
+        .map_err(|error| Error::Msg(format!("cannot parse SVG '{raw}': {error}")))?;
+    let size = tree.size();
+    let width = size.width().ceil().max(1.0) as u32;
+    let height = size.height().ceil().max(1.0) as u32;
+    let scale = (MAX_SVG_SIDE as f64 / width.max(height).max(1) as f64).min(1.0);
+    let target_w = ((width as f64) * scale).round().max(1.0) as u32;
+    let target_h = ((height as f64) * scale).round().max(1.0) as u32;
+    let mut pixmap = resvg::tiny_skia::Pixmap::new(target_w, target_h)
+        .ok_or_else(|| Error::Msg(format!("cannot allocate SVG raster for '{raw}'")))?;
+    let transform = resvg::tiny_skia::Transform::from_scale(scale as f32, scale as f32);
+    resvg::render(&tree, transform, &mut pixmap.as_mut());
+    pixmap
+        .encode_png()
+        .map_err(|error| Error::Msg(format!("cannot encode SVG '{raw}': {error}")))
+}
+
+fn normalize_image(bytes: Vec<u8>, raw: &str) -> Result<(Vec<u8>, ImageInfo)> {
+    if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
+        let image = image::load_from_memory_with_format(&bytes, image::ImageFormat::WebP)
+            .map_err(|error| Error::Msg(format!("cannot decode WebP '{raw}': {error}")))?;
+        let mut out = Cursor::new(Vec::new());
+        image
+            .write_to(&mut out, image::ImageFormat::Png)
+            .map_err(|error| Error::Msg(format!("cannot convert WebP '{raw}' to PNG: {error}")))?;
+        let png = out.into_inner();
+        let info = image_info(&png)?;
+        return Ok((png, info));
+    }
+    let sniff = &bytes[..bytes.len().min(2048)];
+    let looks_svg = (bytes.starts_with(b"<svg")
+        || bytes.starts_with(b"<?xml")
+        || sniff.windows(4).any(|window| window == b"<svg"))
+        && !bytes.starts_with(&[0x89, b'P', b'N', b'G'])
+        && &bytes[..bytes.len().min(3)] != b"\xff\xd8\xff";
+    if looks_svg {
+        let png = svg_to_png(&bytes, raw)?;
+        let info = image_info(&png)?;
+        return Ok((png, info));
+    }
+    let info = image_info(&bytes)?;
+    Ok((bytes, info))
 }
 
 fn inside(root: &Path, path: &Path) -> bool {
@@ -400,6 +452,9 @@ struct Renderer {
     paragraphs: usize,
     tables: usize,
     images: usize,
+    diagrams: usize,
+    charts: usize,
+    warnings: Vec<String>,
     title: Option<String>,
     default_title: String,
     number_seq: Option<u32>,
@@ -457,6 +512,72 @@ impl Renderer {
             },
         );
         self.paragraph(Some("CodeBlock"), "", &runs);
+    }
+
+    fn emit_fenced_block(&mut self, language: &str, lines: &[&str]) -> Result<()> {
+        let source = lines.join("\n");
+        let kind = if language == "mermaid" {
+            "mermaid"
+        } else if language == "chart" || language == "chartjs" || language == "chart.js" {
+            "chart"
+        } else {
+            self.emit_code(lines);
+            return Ok(());
+        };
+        let rendered = if kind == "mermaid" {
+            crate::diagram::render_mermaid_png(&source)
+        } else {
+            crate::diagram::render_chart_png(&source)
+        };
+        match rendered {
+            Ok(png) => {
+                let alt = if kind == "mermaid" {
+                    self.diagrams += 1;
+                    "Схема Mermaid"
+                } else {
+                    self.charts += 1;
+                    "График"
+                };
+                if let Err(error) = self.emit_generated_image(alt, png) {
+                    if kind == "mermaid" {
+                        self.diagrams = self.diagrams.saturating_sub(1);
+                    } else {
+                        self.charts = self.charts.saturating_sub(1);
+                    }
+                    self.warnings.push(format!(
+                        "{kind}: не удалось вставить изображение ({error}); исходный код оставлен в документе"
+                    ));
+                    self.emit_diagram_fallback_note(kind, &format!("не удалось вставить изображение: {error}"));
+                    self.emit_code(lines);
+                }
+            }
+            Err(error) => {
+                self.warnings.push(format!(
+                    "{kind}: {error}; исходный код оставлен в документе"
+                ));
+                self.emit_diagram_fallback_note(kind, &error);
+                self.emit_code(lines);
+            }
+        }
+        Ok(())
+    }
+
+    fn emit_diagram_fallback_note(&mut self, kind: &str, reason: &str) {
+        let label = if kind == "mermaid" { "Mermaid-схема" } else { "График" };
+        let text = format!(
+            "{label} не отрендерен — ниже приведён исходный код. {reason}",
+        );
+        self.paragraph(
+            Some("Normal"),
+            "",
+            &run(
+                &text,
+                RunStyle {
+                    italic: true,
+                    ..RunStyle::default()
+                },
+            ),
+        );
     }
 
     fn emit_list_item(&mut self, numbered: bool, runs: &str) {
@@ -568,8 +689,14 @@ impl Renderer {
                 "image '{raw}' is too large ({length} bytes, limit {MAX_IMAGE_BYTES} bytes)"
             ));
         }
-        let bytes = fs::read(&path)?;
-        let info = image_info(&bytes)?;
+        let raw_bytes = fs::read(&path)?;
+        let (bytes, info) = normalize_image(raw_bytes, raw)?;
+        let cached = self.store_media(bytes, info);
+        self.image_cache.insert(path, cached.clone());
+        Ok(cached)
+    }
+
+    fn store_media(&mut self, bytes: Vec<u8>, info: ImageInfo) -> CachedImage {
         let index = self.media.len() + 1;
         let filename = format!("image{index}.{}", info.ext);
         let rid = format!("rId{}", self.next_rel_id);
@@ -586,8 +713,25 @@ impl Renderer {
             width_px: info.width_px,
             height_px: info.height_px,
         };
-        self.image_cache.insert(path, cached.clone());
-        Ok(cached)
+        cached
+    }
+
+    fn emit_generated_image(&mut self, alt: &str, png: Vec<u8>) -> Result<()> {
+        self.reset_list();
+        if self.images >= MAX_IMAGES {
+            return msg(format!("too many images in document (limit {MAX_IMAGES})"));
+        }
+        if png.len() as u64 > MAX_IMAGE_BYTES {
+            return msg(format!(
+                "rendered diagram is too large ({} bytes, limit {MAX_IMAGE_BYTES} bytes)",
+                png.len()
+            ));
+        }
+        let info = image_info(&png)?;
+        let image = self.store_media(png, info);
+        self.emit_image_drawing(&image, alt)?;
+        self.images += 1;
+        Ok(())
     }
 
     fn emit_image(&mut self, alt: &str, raw: &str) -> Result<()> {
@@ -596,6 +740,12 @@ impl Renderer {
             return msg(format!("too many images in document (limit {MAX_IMAGES})"));
         }
         let image = self.load_image(raw)?;
+        self.emit_image_drawing(&image, alt)?;
+        self.images += 1;
+        Ok(())
+    }
+
+    fn emit_image_drawing(&mut self, image: &CachedImage, alt: &str) -> Result<()> {
         let natural_width = image.width_px as f64 / 96.0;
         let width_inches = natural_width.min(MAX_IMAGE_INCHES);
         let cx = (width_inches * EMU_PER_INCH).round().max(1.0) as u64;
@@ -625,7 +775,6 @@ impl Renderer {
                 self.paragraph(Some("Normal"), "<w:jc w:val=\"center\"/>", &caption);
             }
         }
-        self.images += 1;
         Ok(())
     }
 
@@ -636,15 +785,24 @@ impl Renderer {
         let mut index = 0usize;
         let mut in_code = false;
         let mut code_lines: Vec<&str> = Vec::new();
+        let mut code_language = String::new();
         while index < lines.len() {
             let line = lines[index];
             if line.trim_start().starts_with("```") {
                 if in_code {
-                    self.emit_code(&code_lines);
+                    self.emit_fenced_block(&code_language, &code_lines)?;
                     code_lines.clear();
+                    code_language.clear();
                     in_code = false;
                 } else {
                     in_code = true;
+                    code_language = line
+                        .trim_start()
+                        .trim_start_matches("```")
+                        .split_whitespace()
+                        .next()
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
                     self.reset_list();
                 }
                 index += 1;
@@ -774,8 +932,11 @@ impl Renderer {
         let stats = DocxStats {
             bytes: length,
             images: self.images,
+            diagrams: self.diagrams,
+            charts: self.charts,
             tables: self.tables,
             paragraphs: self.paragraphs,
+            warnings: self.warnings,
         };
         Ok(RenderedDocx {
             bytes,
@@ -999,6 +1160,75 @@ mod tests {
         assert_xml(&document);
         assert!(document.contains("строка без закрытия"));
         assert!(document.contains("w:val=\"CodeBlock\""));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn renders_mermaid_and_chart_blocks_as_word_media() {
+        let dir = workspace("diagrams");
+        let markdown = "# Схема и график\n\nДо.\n\n```mermaid\nflowchart LR\n  A[Отчёт] --> B[Word]\n```\n\nМежду.\n\n```chart\n{\"type\":\"bar\",\"title\":\"Продажи\",\"labels\":[\"янв\",\"фев\"],\"datasets\":[{\"label\":\"факт\",\"data\":[1,2]}]}\n```\n\nПосле.\n";
+        let rendered = render_text(&dir, "report.md", markdown);
+        assert_eq!(rendered.stats.diagrams, 1);
+        assert_eq!(rendered.stats.charts, 1);
+        assert_eq!(rendered.stats.images, 2);
+        assert!(rendered.stats.warnings.is_empty(), "{:?}", rendered.stats.warnings);
+        let document = part(&rendered, "word/document.xml");
+        assert_xml(&document);
+        assert_eq!(document.matches("<w:drawing>").count(), 2);
+        assert!(document.contains("Схема Mermaid"));
+        assert!(document.contains("График"));
+        assert!(!document.contains("flowchart LR"));
+        let rels = part(&rendered, "word/_rels/document.xml.rels");
+        assert!(rels.contains("Target=\"media/image1.png\""));
+        assert!(rels.contains("Target=\"media/image2.png\""));
+        let mut archive = zip::ZipArchive::new(Cursor::new(rendered.bytes.clone())).unwrap();
+        for name in ["word/media/image1.png", "word/media/image2.png"] {
+            let mut entry = archive.by_name(name).unwrap();
+            let mut bytes = Vec::new();
+            entry.read_to_end(&mut bytes).unwrap();
+            assert!(bytes.starts_with(&[0x89, b'P', b'N', b'G']));
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn invalid_diagram_falls_back_to_code_with_warning() {
+        let dir = workspace("bad-diagrams");
+        let markdown = "```chart\n{not valid json\n```\n\n```mermaid\nflowchart LR\n  A --> B\n```\n";
+        let rendered = render_text(&dir, "report.md", markdown);
+        assert_eq!(rendered.stats.charts, 0);
+        assert_eq!(rendered.stats.diagrams, 1);
+        assert_eq!(rendered.stats.warnings.len(), 1);
+        assert!(rendered.stats.warnings[0].contains("chart"));
+        let document = part(&rendered, "word/document.xml");
+        assert!(document.contains("не отрендерен"));
+        assert!(document.contains("{not valid json"));
+        assert!(document.contains("w:val=\"CodeBlock\""));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn converts_svg_and_webp_images_to_png_media() {
+        let dir = workspace("vector-webp");
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="120" height="60"><rect width="120" height="60" fill="#4472c4"/><text x="8" y="34" font-size="16" fill="white">Тест</text></svg>"##;
+        fs::write(dir.join("diagram.svg"), svg).unwrap();
+        let img = image::RgbaImage::from_pixel(20, 10, image::Rgba([200, 40, 40, 255]));
+        img.save_with_format(dir.join("photo.webp"), image::ImageFormat::WebP).unwrap();
+        let rendered = render_text(
+            &dir,
+            "report.md",
+            "# Медиа\n\n![Вектор](diagram.svg)\n\n![Фото](photo.webp)\n",
+        );
+        assert_eq!(rendered.stats.images, 2);
+        assert!(rendered.stats.warnings.is_empty());
+        let rels = part(&rendered, "word/_rels/document.xml.rels");
+        assert!(rels.contains("Target=\"media/image1.png\""));
+        assert!(rels.contains("Target=\"media/image2.png\""));
+        let mut archive = zip::ZipArchive::new(Cursor::new(rendered.bytes.clone())).unwrap();
+        let mut image = Vec::new();
+        archive.by_name("word/media/image1.png").unwrap().read_to_end(&mut image).unwrap();
+        assert_eq!(u32::from_be_bytes(image[16..20].try_into().unwrap()), 120);
+        assert_eq!(u32::from_be_bytes(image[20..24].try_into().unwrap()), 60);
         let _ = fs::remove_dir_all(&dir);
     }
 }

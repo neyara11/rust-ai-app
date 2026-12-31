@@ -1,6 +1,6 @@
 [package]
 name = "eco-platform"
-version = "0.10.0"
+version = "0.11.0"
 edition = "2021"
 description = "Desktop platform for signed AI agent mini-apps"
 license = "UNLICENSED"
@@ -28,6 +28,16 @@ zip = { version = "2", default-features = false, features = ["deflate"] }
 thiserror = "2"
 ureq = { version = "2", default-features = false, features = ["json", "native-tls"] }
 base64 = "0.22"
+pdfium-render = "0.9.8"
+merman = { version = "0.10", default-features = false, features = [
+    "all-diagrams",
+    "png",
+    "layout-cytoscape",
+    "system-fonts",
+] }
+charts-rs = { version = "2", features = ["png"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "bmp", "webp"] }
+resvg = "0.47"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [

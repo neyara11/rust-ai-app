@@ -58,6 +58,9 @@ const FILE_TOOLS: &[&str] = &[
     "zip_list",
     "zip_read",
     "markdown_to_docx",
+    "pdf_info",
+    "pdf_read",
+    "pdf_render_pages",
 ];
 /// Platform-owned, read-only access to the app's own artifact dumps, so the
 /// agent can read a truncated tool result instead of asking the user to grep
@@ -1704,6 +1707,16 @@ impl Proxy {
         if bytes < DUMP_MIN_BYTES && !truncated {
             return;
         }
+        if value
+            .get("content")
+            .and_then(Value::as_array)
+            .map(|items| items.iter().any(|item| item.get("type").and_then(Value::as_str) != Some("text")))
+            .unwrap_or(false)
+        {
+            // Image payloads are for the model context only; never copy base64
+            // pages into the NDJSON artifact dump.
+            return;
+        }
         let (source, tool) = match route {
             Route::Files => ("files".to_string(), name.to_string()),
             Route::Memory => ("memory".to_string(), name.to_string()),
@@ -2225,7 +2238,7 @@ fn file_specs() -> Vec<Value> {
         }),
         json!({
             "name": "markdown_to_docx",
-            "description": "Платформенный экспорт markdown в Word (.docx), независимый от пакетных конвертеров приложений. input — относительный путь к исходному markdown, output — относительный путь результата с расширением .docx. Поддерживаются заголовки, абзацы, **жирный**, *курсив*, inline-код, ссылки, маркированные и нумерованные списки, цитаты, блоки кода, GFM-таблицы и картинки отдельной строкой ![Подпись](путь) относительно входного файла внутри рабочей папки. Существующий output заменяется только при overwrite: true. Запись проходит подтверждение и аудит.",
+            "description": "Платформенный экспорт markdown в Word (.docx), независимый от пакетных конвертеров приложений. input — относительный путь к исходному markdown, output — относительный путь результата с расширением .docx. Поддерживаются заголовки, абзацы, **жирный**, *курсив*, inline-код, ссылки, маркированные и нумерованные списки, цитаты, блоки кода, GFM-таблицы, картинки отдельной строкой ![Подпись](путь) (PNG, JPEG, GIF, BMP, WebP, SVG; путь относительно входного файла внутри рабочей папки), а также блоки ```mermaid и ```chart — они рендерятся в картинки Word встроенным офлайн-рендерером. Возвращает images, diagrams, charts, warnings: невалидная или неподдерживаемая схема/график не теряются — исходный код остаётся в документе, а предупреждение приходит в warnings. Существующий output заменяется только при overwrite: true. Запись проходит подтверждение и аудит.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -2234,6 +2247,52 @@ fn file_specs() -> Vec<Value> {
                     "overwrite": { "type": "boolean", "default": false, "description": "true — разрешить замену существующего файла output" }
                 },
                 "required": ["input", "output"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "pdf_info",
+            "description": "Сведения о PDF из рабочей папки без рендера: число страниц, размеры страниц в пунктах, число текстовых страниц, номера страниц без текстового слоя (needs_vision_pages), метаданные. path — относительный путь к PDF; password — необязательный пароль. Если в документе только сканы, для просмотра используй platform_pdf_render_pages.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Относительный путь к PDF внутри рабочей папки" },
+                    "password": { "type": "string", "description": "Необязательный пароль PDF" }
+                },
+                "required": ["path"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "pdf_read",
+            "description": "Читает текстовый слой выбранных страниц PDF (не сканы). path — относительный путь; pages — строка вроде \"1-3,5\" или массив номеров (по умолчанию все, не более 40 страниц за вызов); password — необязательный пароль. Возвращает pages[{page,width_pt,height_pt,text,text_chars,has_text,needs_vision,text_truncated}], truncated. max_chars ограничивает суммарный текст (по умолчанию 40000, максимум 120000). geometry: true добавляет glyphs — массив [символ, x, y, ширина, высота, размер_шрифта] в пунктах страницы с началом координат в левом верхнем углу; это позволяет восстановить колонки и строки таблиц. max_glyphs (по умолчанию 3000) ограничивает объём геометрии. Страницы с needs_vision: true нужно рендерить в картинки и смотреть vision-моделью.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "pages": { "description": "Номера страниц с 1: \"1-3,5\", \"all\" или массив чисел" },
+                    "password": { "type": "string" },
+                    "geometry": { "type": "boolean", "default": false, "description": "Вернуть координаты символов (glyphs) для разбора таблиц" },
+                    "max_chars": { "type": "integer", "minimum": 1000, "maximum": 120000, "default": 40000 },
+                    "max_glyphs": { "type": "integer", "minimum": 100, "maximum": 20000, "default": 3000 }
+                },
+                "required": ["path"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "pdf_render_pages",
+            "description": "Рендерит выбранные страницы PDF в PNG/JPEG и возвращает их как изображения (MCP image content): модель с vision видит эти страницы в этом же ходе. Используй для сканов, страниц без текстового слоя и сложных визуальных таблиц. path — относительный путь; pages — обязательно, строка \"1-3,5\" или массив номеров, не более 8 страниц за вызов (большие документы — порциями); dpi — 72..200, по умолчанию 150; format — png (по умолчанию) или jpeg; password — необязательный пароль. Оригинал не изменяется, рендер кэшируется в .platform/pdf-cache по SHA-256 файла, номеру страницы, DPI и формату. Длинная сторона ограничена 2400 px, изображение — 8 МиБ. Перед вызовом убедись, что у модели включён vision; без vision изображения не дойдут.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "pages": { "description": "Номера страниц с 1: \"1-3,5\" или массив чисел; максимум 8 страниц за вызов" },
+                    "dpi": { "type": "integer", "minimum": 72, "maximum": 200, "default": 150 },
+                    "format": { "enum": ["png", "jpeg", "jpg"], "default": "png" },
+                    "password": { "type": "string" }
+                },
+                "required": ["path", "pages"],
                 "additionalProperties": false
             }
         }),
@@ -2361,7 +2420,7 @@ fn package_spec(tool: &ToolDef) -> Value {
 
 /// Resolves a model-supplied path against the workspace. Absolute paths,
 /// parent components and symlink escapes are rejected.
-fn resolve_path(workspace: &Path, raw: &str, for_write: bool) -> Result<PathBuf> {    let raw = raw.trim();
+pub(crate) fn resolve_path(workspace: &Path, raw: &str, for_write: bool) -> Result<PathBuf> {    let raw = raw.trim();
     if raw.is_empty() {
         return msg("path is empty");
     }
@@ -3005,12 +3064,16 @@ fn file_call(workspace: &Path, name: &str, args: &Value) -> Result<Value> {
                 "output": raw_output,
                 "bytes": rendered.bytes.len(),
                 "images": rendered.stats.images,
+                "diagrams": rendered.stats.diagrams,
+                "charts": rendered.stats.charts,
                 "tables": rendered.stats.tables,
                 "paragraphs": rendered.stats.paragraphs,
+                "warnings": rendered.stats.warnings,
                 "title": rendered.title,
                 "overwritten": existed
             }))
         }
+        "pdf_info" | "pdf_read" | "pdf_render_pages" => crate::pdf::call(workspace, name, args),
         "delete_file" => {
             let raw = text_arg(args, "path")?;
             let trimmed = raw.trim();
@@ -3034,13 +3097,20 @@ fn file_call(workspace: &Path, name: &str, args: &Value) -> Result<Value> {
 }
 
 /// Passes a well-formed remote MCP result through unchanged, otherwise wraps
-/// the capped JSON in a single text content item.
+/// the capped JSON in a single text content item. Results carrying images
+/// (platform_pdf_render_pages) pass through as-is: their binary payload is
+/// already bounded by the PDF layer and must reach the model as image content.
 fn wrap_result(value: Value, limit: usize) -> (Value, usize, bool) {
     let compact_len = serde_json::to_string(&value)
         .map(|s| s.len())
         .unwrap_or(usize::MAX);
     let has_content = value.get("content").and_then(Value::as_array).is_some();
-    if has_content && compact_len <= limit {
+    let has_media = value
+        .get("content")
+        .and_then(Value::as_array)
+        .map(|items| items.iter().any(|item| item.get("type").and_then(Value::as_str) != Some("text")))
+        .unwrap_or(false);
+    if has_content && (compact_len <= limit || has_media) {
         return (value, compact_len, false);
     }
     let is_error = value
@@ -4363,5 +4433,20 @@ mod tests {
         for now in 0..5 {
             enforce_tool_limits(&mut state, None, Some(1), None, now).unwrap();
         }
+    }
+
+    #[test]
+    fn result_with_image_content_is_not_truncated_by_text_wrapper() {
+        let result = json!({
+            "content": [
+                { "type": "text", "text": "{\"pages\":[1]}" },
+                { "type": "image", "data": "A".repeat(400_000), "mimeType": "image/png" }
+            ],
+            "isError": false
+        });
+        let (wrapped, bytes, truncated) = wrap_result(result.clone(), 1024);
+        assert_eq!(wrapped, result);
+        assert!(!truncated);
+        assert!(bytes > 400_000);
     }
 }

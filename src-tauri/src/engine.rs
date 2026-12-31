@@ -374,6 +374,13 @@ fn build_parts(text: &str, attachments: &[AttachmentInput]) -> Vec<Value> {
                 "url": format!("data:{mime};base64,{}", attachment.data.trim()),
                 "filename": name
             }));
+        } else if mime == "application/pdf" {
+            let text = base64::engine::general_purpose::STANDARD
+                .decode(attachment.data.trim())
+                .ok()
+                .map(|bytes| crate::pdf::attachment_text(&bytes, &name))
+                .unwrap_or_else(|| format!("[attachment: {name}]"));
+            parts.push(json!({ "type": "text", "text": text }));
         } else {
             // Documents are staged into the workspace inbox; the model gets a
             // chip-like text part plus the inbox path appended by the caller.
@@ -1955,12 +1962,29 @@ fn platform_tools_prompt(
                 .to_string(),
         );
         lines.push(
+            "- `platform_pdf_info` — сведения о PDF из рабочей папки: число страниц, размеры, \
+             сколько страниц с текстовым слоем, какие страницы без текста (`needs_vision_pages`). \
+             `platform_pdf_read` — постраничный текстовый слой: `path`, `pages` (\"1-3,5\" или \
+             массив номеров), при необходимости `geometry: true` — вернёт `glyphs` с координатами \
+             каждого символа для разбора таблиц, `max_chars`/`max_glyphs` ограничивают объём. \
+             `platform_pdf_render_pages` — рендер выбранных страниц PDF в PNG/JPEG (до 8 страниц \
+             за вызов, `dpi` 72–200, по умолчанию 150); изображения страниц приходят в этом же \
+             ходе и доступны vision-модели. Используй рендер для сканов, страниц с \
+             `needs_vision: true` и визуальных таблиц, а не для чтения обычного текстового слоя. \
+             Документы PDF, приложенные в чат, платформа также разбирает и передаёт текстовый \
+             слой сюда; страницы без текста смотри через `platform_pdf_render_pages`."
+                .to_string(),
+        );
+        lines.push(
             "- `platform_markdown_to_docx` — платформенный экспорт markdown в Word `.docx` \
              без пакетного конвертера: `input` (исходный `.md`) и `output` (`.docx`), оба \
              относительные внутри рабочей папки. Понимает заголовки, абзацы, `**жирный**`, \
              `*курсив*`, inline-код, ссылки, маркированные и нумерованные списки, цитаты, \
-             блоки кода, GFM-таблицы и картинки отдельной строкой `![Подпись](путь)` \
-             относительно входного файла внутри рабочей папки. Существующий `output` \
+             блоки кода, GFM-таблицы, картинки отдельной строкой `![Подпись](путь)` (PNG, JPEG, \
+             GIF, BMP, WebP, SVG) относительно входного файла внутри рабочей папки, а также \
+             блоки ```mermaid и ```chart — они рендерятся в изображения Word офлайн. В ответе \
+             есть `images`, `diagrams`, `charts`, `warnings`; невалидная схема или график \
+             остаётся в документе исходным кодом и попадает в `warnings`. Существующий `output` \
              заменяется только при `overwrite: true`; запись требует подтверждения по \
              политике записи. Это отдельный инструмент: пакетные конвертеры приложений \
              (например, `platform_docx_export` у office-pro) продолжают работать как раньше."
